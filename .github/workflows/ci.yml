@@ -26,6 +26,7 @@ jobs:
       RPC_MAX_IN_FLIGHT: ${{ matrix.concurrency }}
       BASE_RPC_URL: https://mainnet.base.org
       RPC_MIN_INTERVAL_MS: 300
+      RPC_READ_MODE: multicall
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
@@ -33,9 +34,57 @@ jobs:
       - name: Read one Base snapshot
         run: |
           timeout 180 target/debug/arbitrage-lab auto 500000 > smoke.jsonl
-          jq -es 'length == 10 and (map(.block_hash) | unique | length) == 1 and (map([.route,.amount_micro_usdc]) | unique | length) == 10 and all(.[]; .chain_id == 8453 and .loan_fee_source == "aave_onchain" and (.aave_flash_enabled | type) == "boolean" and (.aave_reserve_token_balance_micro_usdc | type) == "string" and (.quote_token == "0x4200000000000000000000000000000000000006") and (.block_timestamp | type) == "string" and .execution_verified == false and .kind == "quote_only_not_execution")' smoke.jsonl
+          jq -es 'length == 10 and (map(.block_hash) | unique | length) == 1 and (map([.route,.amount_micro_usdc]) | unique | length) == 10 and all(.[]; .chain_id == 8453 and .loan_fee_source == "aave_onchain" and (.aave_flash_enabled | type) == "boolean" and (.aave_reserve_token_balance_micro_usdc | type) == "string" and (.quote_token == "0x4200000000000000000000000000000000000006") and (.block_timestamp | type) == "string" and .read_mode == "multicall" and .execution_verified == false and .kind == "quote_only_not_execution")' smoke.jsonl
       - uses: actions/upload-artifact@v4
         with:
           name: base-smoke-observations-${{ matrix.concurrency }}
           path: smoke.jsonl
           retention-days: 7
+
+  multicall-parity:
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 10
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 500
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Compare exact outputs at the same Base block
+        run: |
+          set -euo pipefail
+          export BASE_OBSERVATION_BLOCK="$(curl --fail --silent --show-error --max-time 20 --retry 2 -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' "$BASE_RPC_URL" | jq -er '.result | select(test("^0x[0-9a-fA-F]+$"))')"
+          RPC_READ_MODE=direct timeout 180 target/release/arbitrage-lab auto 500000 > direct.jsonl
+          RPC_READ_MODE=multicall timeout 180 target/release/arbitrage-lab auto 500000 > multicall.jsonl
+          jq -csS 'map(del(.sample_latency_ms,.read_mode)) | sort_by(.quote_token,.route,.amount_micro_usdc)' direct.jsonl > direct.compare
+          jq -csS 'map(del(.sample_latency_ms,.read_mode)) | sort_by(.quote_token,.route,.amount_micro_usdc)' multicall.jsonl > multicall.compare
+          cmp direct.compare multicall.compare
+          jq -es 'length == 10' multicall.jsonl
+          for file in direct.jsonl multicall.jsonl; do jq -cs '{mode:.[0].read_mode, latency_ms:.[0].sample_latency_ms, rows:length, block:.[0].block}' "$file"; done
+      - name: Discover additional verified Base token pairs
+        env:
+          BASE_QUOTE_TOKENS: 0x4200000000000000000000000000000000000006,0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf,0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca
+        run: |
+          RPC_READ_MODE=multicall timeout 180 target/release/arbitrage-lab auto 500000 > expanded.jsonl
+          jq -es 'length >= 10 and (map(.block_hash) | unique | length) == 1 and all(.[]; .execution_verified == false and .read_mode == "multicall")' expanded.jsonl
+          jq -cs '{quote_rows:length, tokens:(map(.quote_token)|unique), discovered_pools:(map([.uni_pool,.aero_pool])|flatten|unique|length), latency_ms:.[0].sample_latency_ms}' expanded.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: multicall-parity-and-coverage
+          path: |
+            direct.jsonl
+            multicall.jsonl
+            expanded.jsonl
+          retention-days: 7
+  dashboard-https:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify published research snapshot over HTTPS
+        run: |
+          curl --fail --silent --show-error --max-time 20 --retry 2 https://flashloan.smarbiz.sbs/ -o dashboard.html
+          grep -q 'Market observatory' dashboard.html
+          curl --fail --silent --show-error --max-time 20 --retry 2 https://flashloan.smarbiz.sbs/api/snapshot | jq -e '.mode == "verified_snapshot" and .automatic_sync == false and .actual_trades == 0'
