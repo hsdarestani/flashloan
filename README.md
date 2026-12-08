@@ -27,13 +27,13 @@ Arguments: `auto` reads the Aave flash premium at the quote block (or supply an 
 Results are quote estimates, not atomic simulations, executable opportunities or realized profit. Cost inputs and candidate counts must not be presented as evidence of earnings.
 
 ## Server deployment
-See [deploy/README.md](deploy/README.md) for a hardened systemd service and configuration. The previous V0.4 collector was installed on the BeOnMeet server as an isolated service; V0.4.1 passed CI and was installed on the BeOnMeet server; the opt-in V3 preview is not deployed.
+See [deploy/README.md](deploy/README.md) for a hardened systemd service and configuration. The previous V0.4 collector was installed on the BeOnMeet server as an isolated service; V0.5 with optimized V3 quotes passed CI and was installed on BeOnMeet; the first verified server snapshot had 18 pools and 150 quote rows. The new V3/Aerodrome extension is not deployed.
 
 ## Experimental Uniswap V3 coverage
 
 Set `BASE_ENABLE_V3=1` for opt-in Uniswap V3 research. The normal collector mode remains unchanged by default. Factory discovery checks four fee tiers (100, 500, 3000, 10000 millionths, equivalent to 1, 5, 30 and 100 bps), verifies token addresses and pool fee, and screens active liquidity. For each existing V2/Aerodrome matched token, the engine quotes V2/V3 round trips in both directions. QuoterV2 is invoked via eth_call only; no transaction submission is supported. Quote failures and coverage are logged separately.
 
-V3 rows have a distinct kind (`v3_quote_only_not_execution`) and must not be mixed into older two-DEX audit counts. The V3 quoter gas field is the quoter estimate for one leg, not actual execution cost. A quote may not prove complete fill or atomic execution. The cost model is still assumed; validate through atomic simulation. V3/Aerodrome routes, V3/V3 routes, additional tokens lacking the legacy matching pair, and Slipstream remain future work.
+V3 rows have a distinct kind (`v3_quote_only_not_execution`) and must not be mixed into older two-DEX audit counts. The V3 quoter gas field is the quoter estimate for one leg, not actual execution cost. A quote may not prove complete fill or atomic execution. The cost model is still assumed; validate through atomic simulation. Set `BASE_ENABLE_V3_AERO=1` together with `BASE_ENABLE_V3=1` to opt in to experimental V3/Aerodrome round trips in both directions. The engine reuses block-pinned first-leg amounts and records second-leg quotes separately as `v3_aero_quote_only_not_execution`. No real transactions are sent. Cross-venue rows are supported by the Rust evidence analyzer. This extension requires separate live CI validation and a guarded rollout. V3/V3 routes, additional tokens lacking the legacy matching pair, and Slipstream remain future work.
 
 ## Cost sensitivity report
 
