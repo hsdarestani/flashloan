@@ -214,57 +214,75 @@ async fn v3_rows(rpc:&Rpc,block:&str,markets:&[Market],base_rows:&[Value])->Resu
     }
     let raw=rpc.many(block,&discovery).await?;
     let mut out=Vec::new();
-    let mut missing=0;let mut inactive=0;let mut quote_failures=0;let mut discovered=0;
+    let mut missing=0;let mut inactive=0;let mut quote_failures=0;
+    let mut found=Vec::new();
+    let mut metadata=Vec::new();
     for (idx,market) in markets.iter().enumerate(){
-        let (token,uni,_,ru,rw)=market;
+        let (_,uni,_,_,_)=market;
         for (j,tier) in V3_TIERS.iter().copied().enumerate(){
             let pool=address(&raw[idx*V3_TIERS.len()+j])?;
             if pool==ZERO{missing+=1;continue;}
             ensure!(pool!=*uni,"duplicate V2/V3 pool");
-            discovered+=1;
-            let info=rpc.many(block,&[
+            metadata.extend([
                 read_call(&pool,"token0()",&[]),read_call(&pool,"token1()",&[]),
                 read_call(&pool,"fee()",&[]),read_call(&pool,"liquidity()",&[])
-            ]).await?;
-            let (a,b)=(address(&info[0])?,address(&info[1])?);
-            ensure!((a==USDC && b==*token)||(a==*token && b==USDC),"unexpected V3 pool tokens");
-            ensure!(number(&info[2],0)?==tier,"unexpected V3 pool fee");
-            if number(&info[3],0)?==0{inactive+=1;continue;}
-            // Independent quotes are not an atomic round-trip simulation.
-            // Failed quotes are counted explicitly; never replace failure with zero profit.
-            for base in base_rows.iter().filter(|r|r["quote_token"]==json!(token) && r["route"]==json!("uni-aero")){
-                let amount:u128=base["amount_micro_usdc"].as_str().context("missing amount")?.parse()?;
-                let fee:u128=base["loan_fee_bps"].as_str().context("missing premium")?.parse()?;
-                let cost:u128=base["assumed_other_cost_micro_usdc"].as_str().context("missing costs")?.parse()?;
-                let uni_first=v2_out(amount,*ru,*rw)?;
-                let first=v3_quote_call(USDC,token,amount,tier);
-                let mut calls=vec![first];
-                if uni_first>0{calls.push(v3_quote_call(token,USDC,uni_first,tier));}
-                let result=rpc.many(block,&calls).await;
-                let values=match result{Ok(v)=>v,Err(e)=>{quote_failures+=1;eprintln!("V3 quote group failed {block} {token} {tier}: {e}");continue;}};
-                let parsed=(||->Result<_>{
-                    let (mid,gas_first)=parse_v3_quote(&values[0])?;
-                    let v3_first=v2_out(mid,*rw,*ru)?;
-                    let (v2_first,gas_second)=if values.len()==2{parse_v3_quote(&values[1])?}else{(0,0)};
-                    Ok((v3_first,gas_first,v2_first,gas_second))
-                })();
-                let (v3_first,gas_first,v2_first,gas_second)=match parsed{Ok(v)=>v,Err(e)=>{quote_failures+=1;eprintln!("V3 invalid quote group {block} {token} {tier}: {e}");continue;}};
-                for (route,returned,gas) in [("univ3-univ2",v3_first,gas_first),("univ2-univ3",v2_first,gas_second)]{
-                    let estimate=net(amount,returned,fee,cost)?;
-                    let mut row=base.clone();
-                    let object=row.as_object_mut().context("invalid base row")?;
-                    object.remove("aero_pool");
-                    row["route"]=json!(route);
-                    row["kind"]=json!("v3_quote_only_not_execution");
-                    row["uni_v3_pool"]=json!(pool);
-                    row["v3_fee_hundredths_bps"]=json!(tier);
-                    row["v3_quoter_gas_units"]=json!(gas.to_string());
-                    row["returned_micro_usdc"]=json!(returned.to_string());
-                    row["modeled_net_micro_usdc"]=json!(estimate.to_string());
-                    row["positive_estimate"]=json!(estimate>0);
-                    row["execution_verified"]=json!(false);
-                    out.push(row);
-                }
+            ]);
+            found.push((idx,tier,pool));
+        }
+    }
+    let discovered=found.len();
+    let info=rpc.many(block,&metadata).await?;
+    let mut jobs=Vec::new();
+    for ((idx,tier,pool),fields) in found.into_iter().zip(info.chunks_exact(4)){
+        let (token,_,_,ru,rw)=&markets[idx];
+        let (a,b)=(address(&fields[0])?,address(&fields[1])?);
+        ensure!((a==USDC && b==*token)||(a==*token && b==USDC),"unexpected V3 pool tokens");
+        ensure!(number(&fields[2],0)?==tier,"unexpected V3 pool fee");
+        if number(&fields[3],0)?==0{inactive+=1;continue;}
+        for base in base_rows.iter().filter(|r|r["quote_token"]==json!(token) && r["route"]==json!("uni-aero")){
+            let amount:u128=base["amount_micro_usdc"].as_str().context("missing amount")?.parse()?;
+            let fee:u128=base["loan_fee_bps"].as_str().context("missing premium")?.parse()?;
+            let cost:u128=base["assumed_other_cost_micro_usdc"].as_str().context("missing costs")?.parse()?;
+            let uni_first=v2_out(amount,*ru,*rw)?;
+            if uni_first==0{quote_failures+=1;continue;}
+            jobs.push((base.clone(),pool.clone(),tier,amount,fee,cost,*ru,*rw,
+                v3_quote_call(USDC,token,amount,tier),v3_quote_call(token,USDC,uni_first,tier)));
+        }
+    }
+    // Quoter calls can be computationally expensive. Limit each aggregate to eight
+    // calls, and isolate failures instead of discarding other valid quotes.
+    for batch in jobs.chunks(4){
+        let calls:Vec<_>=batch.iter().flat_map(|job|[job.8.clone(),job.9.clone()]).collect();
+        let results=match rpc.many(block,&calls).await{
+            Ok(values)=>values.into_iter().map(Some).collect::<Vec<_>>(),
+            Err(e)=>{
+                eprintln!("V3 quote batch failed {block}: {e}; batch excluded");
+                vec![None;calls.len()]
+            }
+        };
+        for (job,pair) in batch.iter().zip(results.chunks_exact(2)){
+            let (base,pool,tier,amount,fee,cost,ru,rw,_,_)=job;
+            let parsed=(||->Result<_>{
+                let (mid,gas_first)=parse_v3_quote(pair[0].as_deref().context("missing first quote")?)?;
+                let v3_first=v2_out(mid,*rw,*ru)?;
+                let (v2_first,gas_second)=parse_v3_quote(pair[1].as_deref().context("missing second quote")?)?;
+                Ok((v3_first,gas_first,v2_first,gas_second))
+            })();
+            let (v3_first,gas_first,v2_first,gas_second)=match parsed{Ok(v)=>v,Err(e)=>{quote_failures+=1;eprintln!("V3 invalid quote group {block} {pool} {tier}: {e}");continue;}};
+            for (route,returned,gas) in [("univ3-univ2",v3_first,gas_first),("univ2-univ3",v2_first,gas_second)]{
+                let estimate=net(*amount,returned,*fee,*cost)?;
+                let mut row=base.clone();
+                row.as_object_mut().context("invalid base row")?.remove("aero_pool");
+                row["route"]=json!(route);
+                row["kind"]=json!("v3_quote_only_not_execution");
+                row["uni_v3_pool"]=json!(pool);
+                row["v3_fee_hundredths_bps"]=json!(tier);
+                row["v3_quoter_gas_units"]=json!(gas.to_string());
+                row["returned_micro_usdc"]=json!(returned.to_string());
+                row["modeled_net_micro_usdc"]=json!(estimate.to_string());
+                row["positive_estimate"]=json!(estimate>0);
+                row["execution_verified"]=json!(false);
+                out.push(row);
             }
         }
     }
