@@ -71,6 +71,11 @@ jobs:
           RPC_READ_MODE=multicall timeout 180 target/release/arbitrage-lab auto 500000 > expanded.jsonl
           jq -es 'length >= 10 and (map(.block_hash) | unique | length) == 1 and all(.[]; .execution_verified == false and .read_mode == "multicall")' expanded.jsonl
           jq -cs '{quote_rows:length, tokens:(map(.quote_token)|unique), discovered_pools:(map([.uni_pool,.aero_pool])|flatten|unique|length), latency_ms:.[0].sample_latency_ms}' expanded.jsonl
+      - name: Analyze cost sensitivity of observed expanded quotes
+        run: |
+          target/release/evidence_report < expanded.jsonl > evidence.json
+          jq -e '.execution_verified==false and .actual_trades==0 and (.cost_scenarios|length)==6 and .unique_rows>=10' evidence.json
+          cat evidence.json
       - uses: actions/upload-artifact@v4
         with:
           name: multicall-parity-and-coverage
@@ -78,6 +83,7 @@ jobs:
             direct.jsonl
             multicall.jsonl
             expanded.jsonl
+            evidence.json
           retention-days: 7
   dashboard-https:
     runs-on: ubuntu-latest
