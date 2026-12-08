@@ -1,4 +1,4 @@
-# Arbitrage Lab — Rust V0.2
+# Arbitrage Lab — Rust V0.3
 
 Read-only Base mainnet research. No wallet, signer, transaction submission, deployed contract or live trading.
 
@@ -21,20 +21,20 @@ Arguments: `auto` reads the Aave flash premium at the quote block (or supply an 
 - Block-pinned calls, block hash recheck, checked integer arithmetic, JSONL output.
 - Consecutive duplicate block suppression within one run; durable deduplication and reorg reconciliation still required.
 - RPC method allowlist prohibits transaction submission.
-- Sequential blocking RPC polling is a correctness-first prototype, not a low-latency production searcher. No WebSocket yet.
+- Tokio async HTTP polling, parallel independent RPC calls and bounded in-flight concurrency. Set `RPC_MAX_IN_FLIGHT` (1–16, default 4; lower it for rate-limited RPCs). Repeated latest hashes skip expensive quote calls. No WebSocket yet; not a production low-latency searcher.
 
 Results are quote estimates, not atomic simulations, executable opportunities or realized profit. Cost inputs and candidate counts must not be presented as evidence of earnings.
 
 ## Evidence roadmap
 1. Compile/test and verify live RPC/pools; record coverage and failures.
-2. Add async Rust data pipeline, WebSocket events and verified pool discovery, including concentrated liquidity.
+2. Async HTTP pipeline and bounded concurrency implemented. Add WebSocket events and verified pool discovery, including concentrated liquidity.
 3. Aave fee and preliminary reserve screen implemented; verify live RPC compatibility, virtual liquidity and actual execution costs.
 4. Implement exact atomic simulation on Anvil fork, then forward replay with realistic latency and competition; no look-ahead.
 5. Collect seven consecutive days; deduplicate opportunities across block updates and replay, distinguish candidate/atomic/latency-adjusted estimates and actual profits.
 6. Build dashboard and evaluate whether expected profit exceeds all operational costs. Live trading requires separate approval and security review.
 
 ## Live smoke check
-The CI smoke job samples one Base block using the public RPC and checks ten quote-only rows, not profit. Public endpoint failures are possible. The per-block rows represent alternative sizes and directions, not ten independent opportunities; do not sum them.
+The CI smoke job samples Base using the public RPC and checks ten quote-only rows for each of the sequential and parallel modes, not profit. Sampling latency is recorded for diagnosis; different blocks and public RPC variation prevent treating these samples as a controlled speed benchmark. Public endpoint failures are possible. The per-block rows represent alternative sizes and directions, not ten independent opportunities; do not sum them.
 
 ## Contract references
 - https://developers.uniswap.org/docs/protocols/v2/deployments
