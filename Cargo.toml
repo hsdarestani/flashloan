@@ -1,6 +1,6 @@
 [package]
 name = "arbitrage-lab"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 
 [dependencies]
@@ -14,3 +14,5 @@ primitive-types = "0.13"
 
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 futures-util = "0.3"
+
+ethabi = "18"
