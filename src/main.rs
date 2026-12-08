@@ -16,6 +16,9 @@ const UNI: &str = "0x8909dc15e40173ff4699343b6eb8132c65e18ec6";
 const AERO: &str = "0x420dd381b31aef6683db6b902084cb0ffece40da";
 const AAVE_PROVIDER: &str = "0xe20fcbdbffc4dd138ce8b2e6fbb6cb49777ad64d";
 const MULTICALL: &str = "0xca11bde05977b3631167028862be2a173976ca11";
+// Official Base mainnet deployments: developers.uniswap.org/docs/protocols/v3/deployments/v3-base-deployments
+const UNI_V3_FACTORY:&str="0x33128a8fc17869897dce68ed026d694621f6fdfd";
+const UNI_V3_QUOTER:&str="0x3d4e44eb1374240ce5f1b871ab261cd16335b76a";
 const ZERO: &str = "0x0000000000000000000000000000000000000000";
 
 fn addr_word(s: &str) -> String { format!("{:0>64}", &s[2..]) }
@@ -187,7 +190,89 @@ fn quote_tokens(input:&str)->Result<Vec<String>>{
     }
     Ok(tokens)
 }
-async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str)->Result<Vec<Value>>{
+type Market = (String,String,String,u128,u128);
+const V3_TIERS:[u128;4]=[100,500,3000,10000];
+
+fn v3_quote_call(input:&str,output:&str,amount:u128,tier:u128)->ReadCall{
+    read_call(UNI_V3_QUOTER,"quoteExactInputSingle((address,address,uint256,uint24,uint160))",
+        &[addr_word(input),addr_word(output),num_word(amount),num_word(tier),num_word(0)])
+}
+fn parse_v3_quote(raw:&str)->Result<(u128,u128)>{
+    ensure!(raw.len()==258,"unexpected QuoterV2 result length");
+    // sqrtPriceX96 may be wider than u128; do not decode it as an amount.
+    let amount=number(raw,0)?;
+    let gas=number(raw,3)?;
+    ensure!(amount>0 && gas>0,"empty V3 quote");
+    Ok((amount,gas))
+}
+async fn v3_rows(rpc:&Rpc,block:&str,markets:&[Market],base_rows:&[Value])->Result<Vec<Value>>{
+    let mut discovery=Vec::new();
+    for (token,_,_,_,_) in markets{
+        for tier in V3_TIERS{
+            discovery.push(read_call(UNI_V3_FACTORY,"getPool(address,address,uint24)",&[addr_word(USDC),addr_word(token),num_word(tier)]));
+        }
+    }
+    let raw=rpc.many(block,&discovery).await?;
+    let mut out=Vec::new();
+    let mut missing=0;let mut inactive=0;let mut quote_failures=0;let mut discovered=0;
+    for (idx,market) in markets.iter().enumerate(){
+        let (token,uni,_,ru,rw)=market;
+        for (j,tier) in V3_TIERS.iter().copied().enumerate(){
+            let pool=address(&raw[idx*V3_TIERS.len()+j])?;
+            if pool==ZERO{missing+=1;continue;}
+            ensure!(pool!=*uni,"duplicate V2/V3 pool");
+            discovered+=1;
+            let info=rpc.many(block,&[
+                read_call(&pool,"token0()",&[]),read_call(&pool,"token1()",&[]),
+                read_call(&pool,"fee()",&[]),read_call(&pool,"liquidity()",&[])
+            ]).await?;
+            let (a,b)=(address(&info[0])?,address(&info[1])?);
+            ensure!((a==USDC && b==*token)||(a==*token && b==USDC),"unexpected V3 pool tokens");
+            ensure!(number(&info[2],0)?==tier,"unexpected V3 pool fee");
+            if number(&info[3],0)?==0{inactive+=1;continue;}
+            // Independent quotes are not an atomic round-trip simulation.
+            // Failed quotes are counted explicitly; never replace failure with zero profit.
+            for base in base_rows.iter().filter(|r|r["quote_token"]==json!(token) && r["route"]==json!("uni-aero")){
+                let amount:u128=base["amount_micro_usdc"].as_str().context("missing amount")?.parse()?;
+                let fee:u128=base["loan_fee_bps"].as_str().context("missing premium")?.parse()?;
+                let cost:u128=base["assumed_other_cost_micro_usdc"].as_str().context("missing costs")?.parse()?;
+                let uni_first=v2_out(amount,*ru,*rw)?;
+                let first=v3_quote_call(USDC,token,amount,tier);
+                let mut calls=vec![first];
+                if uni_first>0{calls.push(v3_quote_call(token,USDC,uni_first,tier));}
+                let result=rpc.many(block,&calls).await;
+                let values=match result{Ok(v)=>v,Err(e)=>{quote_failures+=1;eprintln!("V3 quote group failed {block} {token} {tier}: {e}");continue;}};
+                let parsed=(||->Result<_>{
+                    let (mid,gas_first)=parse_v3_quote(&values[0])?;
+                    let v3_first=v2_out(mid,*rw,*ru)?;
+                    let (v2_first,gas_second)=if values.len()==2{parse_v3_quote(&values[1])?}else{(0,0)};
+                    Ok((v3_first,gas_first,v2_first,gas_second))
+                })();
+                let (v3_first,gas_first,v2_first,gas_second)=match parsed{Ok(v)=>v,Err(e)=>{quote_failures+=1;eprintln!("V3 invalid quote group {block} {token} {tier}: {e}");continue;}};
+                for (route,returned,gas) in [("univ3-univ2",v3_first,gas_first),("univ2-univ3",v2_first,gas_second)]{
+                    let estimate=net(amount,returned,fee,cost)?;
+                    let mut row=base.clone();
+                    let object=row.as_object_mut().context("invalid base row")?;
+                    object.remove("aero_pool");
+                    row["route"]=json!(route);
+                    row["kind"]=json!("v3_quote_only_not_execution");
+                    row["uni_v3_pool"]=json!(pool);
+                    row["v3_fee_hundredths_bps"]=json!(tier);
+                    row["v3_quoter_gas_units"]=json!(gas.to_string());
+                    row["returned_micro_usdc"]=json!(returned.to_string());
+                    row["modeled_net_micro_usdc"]=json!(estimate.to_string());
+                    row["positive_estimate"]=json!(estimate>0);
+                    row["execution_verified"]=json!(false);
+                    out.push(row);
+                }
+            }
+        }
+    }
+    eprintln!("V3_COVERAGE {}",json!({"block":block,"discovered_pools":discovered,"missing_pools":missing,"inactive_pools":inactive,"failed_quote_groups":quote_failures,"quote_rows":out.len()}));
+    Ok(out)
+}
+
+async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str,enable_v3:bool)->Result<Vec<Value>>{
     let start=Instant::now();
     ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
     let b=rpc.request("eth_getBlockByNumber",json!([block_selector,false])).await?;
@@ -248,6 +333,10 @@ async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,toke
         }
     }
     ensure!(!rows.is_empty(),"no matching configured pools");
+    if enable_v3{
+        let v3=v3_rows(rpc,block,&markets,&rows).await?;
+        rows.extend(v3);
+    }
     let check=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
     ensure!(check["hash"]==json!(hash),"block changed during sampling");
     let latency=start.elapsed().as_millis().to_string();
@@ -281,9 +370,12 @@ async fn main()->Result<()>{
     }
     let rpc=Rpc{url:env::var("BASE_RPC_URL").context("set BASE_RPC_URL")?,client:Client::builder().timeout(Duration::from_secs(12)).build()?,permits:Semaphore::new(limit),next_request:Mutex::new(AsyncInstant::now()),spacing:Duration::from_millis(spacing_ms),multicall:mode=="multicall"};
     let tokens=quote_tokens(&env::var("BASE_QUOTE_TOKENS").unwrap_or_else(|_|WETH.to_owned()))?;
+    let enable_v3=match env::var("BASE_ENABLE_V3").unwrap_or_else(|_|"0".into()).as_str(){
+        "0"=>false,"1"=>true,_=>bail!("BASE_ENABLE_V3 must be 0 or 1")
+    };
     let mut previous=String::new();
     loop {
-        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector).await {
+        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector,enable_v3).await {
             Ok(rows) if !rows.is_empty()=>{
                 let hash=rows[0]["block_hash"].as_str().context("missing hash")?;
                 for row in &rows {println!("{row}");}
@@ -305,5 +397,7 @@ mod tests {
     #[test] fn multicall_encoding(){let call=read_call(UNI,"token0()",&[]);let encoded=encode_multicall(&[call]).unwrap();assert!(encoded.starts_with("0x82ad56cb"));}
     #[test] fn multicall_decoding(){let payload=ethabi::encode(&[Token::Array(vec![Token::Tuple(vec![Token::Bool(true),Token::Bytes(vec![1,2])])])]);let raw=format!("0x{}",hex::encode(payload));assert_eq!(decode_multicall(&raw,1).unwrap(),vec!["0x0102"]);assert!(decode_multicall(&raw,2).is_err());}
     #[test] fn failed_subcall(){let payload=ethabi::encode(&[Token::Array(vec![Token::Tuple(vec![Token::Bool(false),Token::Bytes(vec![])])])]);assert!(decode_multicall(&format!("0x{}",hex::encode(payload)),1).is_err());}
+    #[test] fn v3_quoter_selector_and_arguments(){let (_,data)=v3_quote_call(USDC,WETH,100_000_000,500);assert!(data.starts_with("0xc6a5026a"));assert_eq!(data.len(),10+5*64);assert_eq!(&data[10+3*64..10+4*64],num_word(500));}
+    #[test] fn v3_quote_decoder(){let raw=format!("0x{}{}{}{}",num_word(123),num_word(1),num_word(2),num_word(80000));assert_eq!(parse_v3_quote(&raw).unwrap(),(123,80000));assert!(parse_v3_quote("0x").is_err());}
     #[test] fn invalid_word() {assert!(number("0x",0).is_err());}
 }
