@@ -98,25 +98,26 @@ async fn lender(rpc: &Rpc, block: &str, assumed_fee: Option<u128>) -> Result<Len
     let balance=number(&rpc.call(USDC,block,"balanceOf(address)",&[addr_word(&a_token)]).await?,0)?;
     Ok((fee,Some(enabled==1),Some(balance),Some(pool)))
 }
-async fn pools(rpc: &Rpc, block: &str) -> Result<(String,String)> {
-    let args = [addr_word(USDC),addr_word(WETH)];
+async fn pools(rpc: &Rpc, block: &str, token: &str) -> Result<Option<(String,String)>> {
+    let args = [addr_word(USDC),addr_word(token)];
     let aargs=[args[0].clone(),args[1].clone(),num_word(0)];
     let (uni,aero)=tokio::try_join!(
         rpc.call(UNI,block,"getPair(address,address)",&args),
         rpc.call(AERO,block,"getPool(address,address,bool)",&aargs)
     )?;
     let (uni,aero)=(address(&uni)?,address(&aero)?);
-    ensure!(uni!=ZERO && aero!=ZERO && uni!=aero,"missing or duplicate pool");
-    Ok((uni,aero))
+    if uni==ZERO || aero==ZERO {return Ok(None);}
+    ensure!(uni!=aero,"duplicate pool");
+    Ok(Some((uni,aero)))
 }
-async fn reserves(rpc: &Rpc, block: &str, pool: &str) -> Result<(u128,u128)> {
+async fn reserves(rpc: &Rpc, block: &str, pool: &str, token: &str) -> Result<(u128,u128)> {
     let (t0,t1,raw)=tokio::try_join!(
         rpc.call(pool,block,"token0()",&[]),
         rpc.call(pool,block,"token1()",&[]),
         rpc.call(pool,block,"getReserves()",&[])
     )?;
     let (t0,t1)=(address(&t0)?,address(&t1)?);
-    ensure!((t0==USDC && t1==WETH)||(t0==WETH && t1==USDC),"unexpected tokens");
+    ensure!((t0==USDC && t1==token)||(t0==token && t1==USDC),"unexpected tokens");
     let (r0,r1)=(number(&raw,0)?,number(&raw,1)?);
     ensure!(r0>0 && r1>0,"empty pool");
     Ok(if t0==USDC {(r0,r1)} else {(r1,r0)})
@@ -130,7 +131,17 @@ fn concurrency_limit(value:&str)->Result<usize>{
     ensure!((1..=16).contains(&n),"RPC concurrency must be 1..16");
     Ok(n)
 }
-async fn snapshot(rpc:&Rpc, assumed_fee:Option<u128>, cost:u128, previous:&str)->Result<Vec<Value>>{
+fn quote_tokens(input:&str)->Result<Vec<String>>{
+    let mut tokens=Vec::new();
+    for token in input.split(',').map(|s|s.trim().to_ascii_lowercase()){
+        ensure!(token.len()==42 && token.starts_with("0x") && token[2..].bytes().all(|b|b.is_ascii_hexdigit()),"invalid token address");
+        ensure!(token!=USDC && token!=ZERO,"invalid quote token");
+        if !tokens.contains(&token){tokens.push(token);}
+        ensure!(tokens.len()<=32,"maximum 32 configured tokens");
+    }
+    Ok(tokens)
+}
+async fn snapshot(rpc:&Rpc, assumed_fee:Option<u128>, cost:u128, previous:&str, tokens:&[String])->Result<Vec<Value>>{
     let start=Instant::now();
     ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
     let b=rpc.request("eth_getBlockByNumber",json!(["latest",false])).await?;
@@ -138,11 +149,15 @@ async fn snapshot(rpc:&Rpc, assumed_fee:Option<u128>, cost:u128, previous:&str)-
     let hash=b["hash"].as_str().context("missing hash")?;
     let timestamp=b["timestamp"].as_str().context("missing block timestamp")?;
     if hash==previous {return Ok(Vec::new());}
-    let ((fee,lender_enabled,lender_balance,lender_pool),(uni,aero))=tokio::try_join!(
-        lender(rpc,block,assumed_fee),pools(rpc,block)
-    )?;
+    let (fee,lender_enabled,lender_balance,lender_pool)=lender(rpc,block,assumed_fee).await?;
     ensure!(fee<=10000,"invalid loan premium");
-    let ((ru,rw),_)=tokio::try_join!(reserves(rpc,block,&uni),reserves(rpc,block,&aero))?;
+    let mut rows=Vec::new();
+    for token in tokens {
+    let Some((uni,aero))=pools(rpc,block,token).await? else {
+        eprintln!("no matching pool pair at block {block}: {token}");
+        continue;
+    };
+    let ((ru,rw),_)=tokio::try_join!(reserves(rpc,block,&uni,token),reserves(rpc,block,&aero,token))?;
     let aero_ref=&aero;
     let mut quotes:Vec<(u128,u128,u128)>=stream::iter([100u128,500,1000,5000,10000])
         .map(|size| async move {
@@ -150,18 +165,17 @@ async fn snapshot(rpc:&Rpc, assumed_fee:Option<u128>, cost:u128, previous:&str)-
             let uni_first=v2_out(amount,ru,rw)?;
             let (aero_first,uni_aero)=tokio::try_join!(
                 aero_quote(rpc,block,aero_ref,amount,USDC),
-                aero_quote(rpc,block,aero_ref,uni_first,WETH)
+                aero_quote(rpc,block,aero_ref,uni_first,token)
             )?;
             let aero_uni=if aero_first==0 {0} else {v2_out(aero_first,rw,ru)?};
             Ok::<_,anyhow::Error>((amount,uni_aero,aero_uni))
         }).buffer_unordered(5).try_collect().await?;
     quotes.sort_unstable_by_key(|q|q.0);
-    let mut rows=Vec::new();
     for (amount,uni_aero,aero_uni) in quotes {
         for (route,returned) in [("uni-aero",uni_aero),("aero-uni",aero_uni)] {
             let estimate=net(amount,returned,fee,cost)?;
             rows.push(json!({"chain_id":8453,"block":block,"block_hash":hash,"block_timestamp":timestamp,"route":route,
-                "uni_pool":uni,"aero_pool":aero,"amount_micro_usdc":amount.to_string(),
+                "uni_pool":uni,"aero_pool":aero,"quote_token":token,"amount_micro_usdc":amount.to_string(),
                 "returned_micro_usdc":returned.to_string(),"loan_fee_bps":fee.to_string(),"loan_fee_source":if assumed_fee.is_some(){"assumed"}else{"aave_onchain"},
                 "aave_pool":lender_pool,"aave_flash_enabled":lender_enabled,
                 "aave_reserve_token_balance_micro_usdc":lender_balance.map(|v|v.to_string()),
@@ -170,6 +184,8 @@ async fn snapshot(rpc:&Rpc, assumed_fee:Option<u128>, cost:u128, previous:&str)-
                 "positive_estimate":estimate>0,"execution_verified":false,"kind":"quote_only_not_execution"}));
         }
     }
+    }
+    ensure!(!rows.is_empty(),"no matching configured pools");
     let check=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
     ensure!(check["hash"]==json!(hash),"block changed during sampling");
     let latency=start.elapsed().as_millis().to_string();
@@ -191,9 +207,10 @@ async fn main()->Result<()>{
     let spacing_ms:u64=env::var("RPC_MIN_INTERVAL_MS").unwrap_or_else(|_|"300".into()).parse()?;
     ensure!(spacing_ms<=10000,"RPC_MIN_INTERVAL_MS must be 0..10000");
     let rpc=Rpc{url:env::var("BASE_RPC_URL").context("set BASE_RPC_URL")?,client:Client::builder().timeout(Duration::from_secs(12)).build()?,permits:Semaphore::new(limit),next_request:Mutex::new(AsyncInstant::now()),spacing:Duration::from_millis(spacing_ms)};
+    let tokens=quote_tokens(&env::var("BASE_QUOTE_TOKENS").unwrap_or_else(|_|WETH.to_owned()))?;
     let mut previous=String::new();
     loop {
-        match snapshot(&rpc,fee,cost,&previous).await {
+        match snapshot(&rpc,fee,cost,&previous,&tokens).await {
             Ok(rows) if !rows.is_empty()=>{
                 let hash=rows[0]["block_hash"].as_str().context("missing hash")?;
                 for row in &rows {println!("{row}");}
@@ -211,5 +228,6 @@ mod tests {
     use super::*;
     #[test] fn abi_selector() {assert_eq!(calldata("token0()",&[]),"0x0dfe1681");}
     #[test] fn concurrency_bounds(){assert_eq!(concurrency_limit("4").unwrap(),4);assert!(concurrency_limit("0").is_err());assert!(concurrency_limit("17").is_err());}
+    #[test] fn token_config(){assert_eq!(quote_tokens(&format!("{WETH},{WETH}")).unwrap(),vec![WETH.to_owned()]);assert!(quote_tokens(USDC).is_err());assert!(quote_tokens("invalid").is_err());assert!(quote_tokens(ZERO).is_err());}
     #[test] fn invalid_word() {assert!(number("0x",0).is_err());}
 }
