@@ -2,7 +2,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use arbitrage_lab::{net, v2_out};
 use reqwest::Client;
 use futures_util::{stream, StreamExt, TryStreamExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::time::Instant as AsyncInstant;
 use serde_json::{json, Value};
 use sha3::{Digest, Keccak256};
 use std::{env, time::{Duration, Instant}};
@@ -30,18 +31,45 @@ fn address(s: &str) -> Result<String> {
     Ok(format!("0x{}", w[24..].to_ascii_lowercase()))
 }
 
-struct Rpc { url: String, client: Client, permits: Semaphore }
+struct Rpc { url: String, client: Client, permits: Semaphore, next_request: Mutex<AsyncInstant>, spacing: Duration }
 impl Rpc {
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
         ensure!(matches!(method, "eth_chainId" | "eth_getBlockByNumber" | "eth_call"), "read-only RPC");
-        let _permit = self.permits.acquire().await.context("RPC limiter closed")?;
-        // Do not leak credentials in reqwest error messages.
-        let response = self.client.post(&self.url).json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
-            .send().await.map_err(|_| anyhow!("RPC transport failure"))?;
-        ensure!(response.status().is_success(), "RPC HTTP status {}", response.status());
-        let v: Value = response.json().await.map_err(|_| anyhow!("invalid RPC JSON"))?;
-        ensure!(v["id"] == json!(1) && v.get("error").is_none(), "RPC rejected {method}");
-        v.get("result").cloned().context("missing RPC result")
+        for attempt in 0..=4u32 {
+            let _permit = self.permits.acquire().await.context("RPC limiter closed")?;
+            {
+                let mut next = self.next_request.lock().await;
+                tokio::time::sleep_until(*next).await;
+                *next = AsyncInstant::now() + self.spacing;
+            }
+            // Never print provider URLs or credentials.
+            let response = self.client.post(&self.url).json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+                .send().await.map_err(|_| anyhow!("RPC transport failure"));
+            match response {
+                Ok(response) => {
+                    let status=response.status();
+                    if status.as_u16()==429 || status.is_server_error() {
+                        if attempt==4 { bail!("RPC HTTP status {status} after retries"); }
+                        let delay=response.headers().get("retry-after").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).unwrap_or(0);
+                        // Respect numeric Retry-After; fail rather than retry earlier if excessively long.
+                        ensure!(delay<=60,"RPC requested extended cooldown");
+                        let mut next=self.next_request.lock().await;
+                        *next=(*next).max(AsyncInstant::now()+Duration::from_secs(delay.max(1u64<<attempt)));
+                        continue;
+                    }
+                    ensure!(status.is_success(),"RPC HTTP status {status}");
+                    let v:Value=response.json().await.map_err(|_|anyhow!("invalid RPC JSON"))?;
+                    ensure!(v["id"]==json!(1) && v.get("error").is_none(),"RPC rejected {method}");
+                    return v.get("result").cloned().context("missing RPC result");
+                }
+                Err(e) => {
+                    if attempt==4 { return Err(e); }
+                    let mut next=self.next_request.lock().await;
+                    *next=(*next).max(AsyncInstant::now()+Duration::from_secs(1u64<<attempt));
+                }
+            }
+        }
+        bail!("RPC retry budget exhausted")
     }
     async fn call(&self, target: &str, block: &str, sig: &str, args: &[String]) -> Result<String> {
         let v = self.request("eth_call", json!([{"to":target,"data":calldata(sig,args)},block])).await?;
@@ -160,7 +188,9 @@ async fn main()->Result<()>{
     let interval=args.get(2).map(|s|s.parse::<u64>()).transpose()?;
     if let Some(s)=interval {ensure!(s>=2,"minimum poll interval 2 seconds");}
     let limit=concurrency_limit(&env::var("RPC_MAX_IN_FLIGHT").unwrap_or_else(|_|"4".to_owned()))?;
-    let rpc=Rpc{url:env::var("BASE_RPC_URL").context("set BASE_RPC_URL")?,client:Client::builder().timeout(Duration::from_secs(12)).build()?,permits:Semaphore::new(limit)};
+    let spacing_ms:u64=env::var("RPC_MIN_INTERVAL_MS").unwrap_or_else(|_|"300".into()).parse()?;
+    ensure!(spacing_ms<=10000,"RPC_MIN_INTERVAL_MS must be 0..10000");
+    let rpc=Rpc{url:env::var("BASE_RPC_URL").context("set BASE_RPC_URL")?,client:Client::builder().timeout(Duration::from_secs(12)).build()?,permits:Semaphore::new(limit),next_request:Mutex::new(AsyncInstant::now()),spacing:Duration::from_millis(spacing_ms)};
     let mut previous=String::new();
     loop {
         match snapshot(&rpc,fee,cost,&previous).await {
