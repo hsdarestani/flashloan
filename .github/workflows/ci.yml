@@ -133,3 +133,26 @@ jobs:
             cross.jsonl
             cross-evidence.json
           retention-days: 7
+
+  pool-inventory:
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 8
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 500
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Discover recent USDC V3 pools with bounded read-only event scan
+        run: |
+          timeout 180 target/release/arbitrage-lab --inventory 2000 > inventory.json
+          jq -e '.chain_id == 8453 and .inventory_only == true and .execution_verified == false and .actual_trades == 0 and .factory_mapping_verified == true and (.to_block - .from_block == 1999) and (.created_usdc_pools == (.pools|length)) and all(.pools[]; .approved_for_quotes == false)' inventory.json
+          jq 'del(.pools)' inventory.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usdc-v3-pool-inventory
+          path: inventory.json
+          retention-days: 7
