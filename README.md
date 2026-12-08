@@ -35,6 +35,14 @@ Set `BASE_ENABLE_V3=1` for opt-in Uniswap V3 research. The normal collector mode
 
 V3 rows have a distinct kind (`v3_quote_only_not_execution`) and must not be mixed into older two-DEX audit counts. The V3 quoter gas field is the quoter estimate for one leg, not actual execution cost. A quote may not prove complete fill or atomic execution. The cost model is still assumed; validate through atomic simulation. V3/Aerodrome routes, V3/V3 routes, additional tokens lacking the legacy matching pair, and Slipstream remain future work.
 
+## Cost sensitivity report
+
+```sh
+cargo run --release --bin evidence_report < observations.jsonl
+```
+
+The Rust analyzer recomputes each modeled net using integer arithmetic, rejects inconsistent rows, deduplicates quotes, excludes conflicting observed block heights and groups alternative sizes by pool pair, direction and block. It reports positive estimates under assumed other costs of 0, 0.05, 0.10, 0.25, 0.50 and 1.00 USDC. Only quotes with on-chain premium and a passed basic lender screen enter the sensitivity calculation. Different blocks can still describe the same economic opportunity; this is not a trade count, actual gas measurement or atomic simulation. Input must contain quote JSONL only, with at most one million unique records.
+
 ## Evidence roadmap
 1. Compile/test and verify live RPC/pools; record coverage and failures.
 2. Async HTTP pipeline and bounded concurrency implemented. Add WebSocket events and verified pool discovery, including concentrated liquidity.
