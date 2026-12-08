@@ -2,6 +2,7 @@
 name = "arbitrage-lab"
 version = "0.4.0"
 edition = "2021"
+default-run = "arbitrage-lab"
 
 [dependencies]
 anyhow = "1"
