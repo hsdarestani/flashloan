@@ -43,6 +43,14 @@ cargo run --release --bin evidence_report < observations.jsonl
 
 The Rust analyzer recomputes each modeled net using integer arithmetic, rejects inconsistent rows, deduplicates quotes, excludes conflicting observed block heights and groups alternative sizes by pool pair, direction and block. It reports positive estimates under assumed other costs of 0, 0.05, 0.10, 0.25, 0.50 and 1.00 USDC. Only quotes with on-chain premium and a passed basic lender screen enter the sensitivity calculation. Different blocks can still describe the same economic opportunity; this is not a trade count, actual gas measurement or atomic simulation. Input must contain quote JSONL only, with at most one million unique records.
 
+## Independent pool inventory
+
+```sh
+cargo run --release -- --inventory 2000 > inventory.json
+```
+
+Scans recent USDC pair creation events emitted by the official Uniswap V3 factory, using 500-block chunks and a 100-block head delay. The lookback is bounded to 10,000 blocks per invocation. Candidate pool addresses are independently checked against the factory mapping at the end of the range and the anchor hash is rechecked. This delay is not proof of finality; the scan is only a recent creation inventory, not all existing pools. Candidate tokens are unapproved for quoting and no token transfers, swaps, or trading are performed. Liquidity and token safety require separate review. CI verifies the bounded range and report schema; zero newly created pools is a valid result.
+
 ## Evidence roadmap
 1. Compile/test and verify live RPC/pools; record coverage and failures.
 2. Async HTTP pipeline and bounded concurrency implemented. Add WebSocket events and verified pool discovery, including concentrated liquidity.
