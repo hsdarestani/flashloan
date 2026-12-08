@@ -69,7 +69,7 @@ fn decode_multicall(raw:&str, expected:usize)->Result<Vec<String>>{
 struct Rpc { url: String, client: Client, permits: Semaphore, next_request: Mutex<AsyncInstant>, spacing: Duration, multicall: bool }
 impl Rpc {
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        ensure!(matches!(method, "eth_chainId" | "eth_getBlockByNumber" | "eth_call"), "read-only RPC");
+        ensure!(matches!(method, "eth_chainId" | "eth_getBlockByNumber" | "eth_call" | "eth_getLogs"), "read-only RPC");
         for attempt in 0..=4u32 {
             let _permit = self.permits.acquire().await.context("RPC limiter closed")?;
             {
@@ -406,9 +406,104 @@ async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,toke
     }
     Ok(rows)
 }
+// Inventory is deliberately separate from quote selection: unknown tokens are
+// recorded as candidates only. It never calls token methods or executes swaps.
+const POOL_CREATED:&str="PoolCreated(address,address,uint24,int24,address)";
+fn quantity(raw:&str)->Result<u64>{
+    let value=raw.strip_prefix("0x").context("missing quantity prefix")?;
+    ensure!(!value.is_empty(),"empty quantity");
+    Ok(u64::from_str_radix(value,16)?)
+}
+fn parse_pool_created(log:&Value,signature:&str,from:u64,to:u64)->Result<Value>{
+    ensure!(log["address"].as_str().map(|s|s.eq_ignore_ascii_case(UNI_V3_FACTORY))==Some(true),"unexpected event emitter");
+    ensure!(log["removed"]==json!(false),"removed or unconfirmed log");
+    let topics=log["topics"].as_array().context("missing event topics")?;
+    ensure!(topics.len()==4 && topics[0].as_str()==Some(signature),"wrong event signature");
+    let token0=address(topics[1].as_str().context("missing token0")?)?;
+    let token1=address(topics[2].as_str().context("missing token1")?)?;
+    ensure!(token0<token1 && (token0==USDC || token1==USDC),"invalid or non-USDC pair");
+    let tier=number(topics[3].as_str().context("missing fee")?,0)?;
+    ensure!(tier<1_000_000,"invalid pool fee");
+    let data=log["data"].as_str().context("missing event data")?;
+    ensure!(data.len()==130,"incorrect event data length");
+    let spacing=number(data,0)?;
+    ensure!(spacing>0 && spacing<=8_388_607,"invalid tick spacing");
+    let pool=address(&format!("0x{}",word(data,1)?))?;
+    ensure!(pool!=ZERO,"zero pool");
+    let block=quantity(log["blockNumber"].as_str().context("missing event height")?)?;
+    ensure!((from..=to).contains(&block),"event outside requested interval");
+    let hash=log["blockHash"].as_str().context("missing block hash")?;
+    ensure!(hash.len()==66 && hash.starts_with("0x") && hash[2..].bytes().all(|b|b.is_ascii_hexdigit()),"invalid event block hash");
+    Ok(json!({"pool":pool,"token0":token0,"token1":token1,"fee_hundredths_bps":tier.to_string(),
+        "tick_spacing":spacing.to_string(),"created_block":block,"created_block_hash":hash,
+        "inventory_only":true,"approved_for_quotes":false}))
+}
+async fn inventory(rpc:&Rpc,lookback:u64)->Result<Value>{
+    use std::collections::{BTreeMap,BTreeSet};
+    ensure!((1..=10_000).contains(&lookback),"inventory lookback must be 1..10000 blocks");
+    ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
+    let head=rpc.request("eth_getBlockByNumber",json!(["latest",false])).await?;
+    let height=quantity(head["number"].as_str().context("missing head")?)?;
+    let end=height.checked_sub(100).context("head too low")?;
+    let begin=end.checked_add(1).and_then(|v|v.checked_sub(lookback)).context("invalid lookback")?;
+    let end_tag=format!("0x{end:x}");
+    let anchor=rpc.request("eth_getBlockByNumber",json!([end_tag,false])).await?;
+    let hash=anchor["hash"].as_str().context("missing range anchor")?;
+    let sig=format!("0x{}",hex::encode(Keccak256::digest(POOL_CREATED.as_bytes())));
+    let usdc=format!("0x{}",addr_word(USDC));
+    let mut pools=BTreeMap::new();
+    let mut cursor=begin;
+    while cursor<=end{
+        let last=end.min(cursor+499);
+        for topics in [json!([sig,usdc]),json!([sig,null,usdc])]{
+            let filter=json!({"address":UNI_V3_FACTORY,"fromBlock":format!("0x{cursor:x}"),"toBlock":format!("0x{last:x}"),"topics":topics});
+            let result=rpc.request("eth_getLogs",json!([filter])).await?;
+            for log in result.as_array().context("invalid log response")?{
+                let row=parse_pool_created(log,&sig,cursor,last)?;
+                let pool=row["pool"].as_str().context("missing pool")?.to_owned();
+                if let Some(old)=pools.insert(pool,row.clone()){ensure!(old==row,"conflicting pool creation logs");}
+                ensure!(pools.len()<=10_000,"inventory result limit exceeded");
+            }
+        }
+        cursor=last+1;
+    }
+    let rows:Vec<_>=pools.into_values().collect();
+    let calls=rows.iter().map(|r|->Result<ReadCall>{
+        let a=r["token0"].as_str().context("missing token0")?;
+        let b=r["token1"].as_str().context("missing token1")?;
+        let fee:u128=r["fee_hundredths_bps"].as_str().context("missing fee")?.parse()?;
+        Ok(read_call(UNI_V3_FACTORY,"getPool(address,address,uint24)",&[addr_word(a),addr_word(b),num_word(fee)]))
+    }).collect::<Result<Vec<_>>>()?;
+    let verified=rpc.many(&end_tag,&calls).await?;
+    for (r,raw) in rows.iter().zip(verified.iter()){
+        ensure!(address(raw)?==r["pool"].as_str().context("missing pool")?,"factory mapping disagrees with event");
+    }
+    let check=rpc.request("eth_getBlockByNumber",json!([end_tag,false])).await?;
+    ensure!(check["hash"]==json!(hash),"inventory anchor changed");
+    let tokens:BTreeSet<_>=rows.iter().map(|r|if r["token0"]==json!(USDC){r["token1"].as_str().unwrap()}else{r["token0"].as_str().unwrap()}).collect();
+    Ok(json!({"chain_id":8453,"from_block":begin,"to_block":end,"anchor_hash":hash,"head_delay_blocks":100,
+        "created_usdc_pools":rows.len(),"distinct_candidate_tokens":tokens.len(),"factory_mapping_verified":true,
+        "inventory_only":true,"execution_verified":false,"actual_trades":0,"pools":rows,
+        "note":"Only pool creations within the scanned interval, not all existing pools. No liquidity, token safety, profitability or finality is established."}))
+}
+fn build_rpc()->Result<Rpc>{
+    let limit=concurrency_limit(&env::var("RPC_MAX_IN_FLIGHT").unwrap_or_else(|_|"4".to_owned()))?;
+    let spacing_ms:u64=env::var("RPC_MIN_INTERVAL_MS").unwrap_or_else(|_|"300".into()).parse()?;
+    ensure!(spacing_ms<=10000,"RPC_MIN_INTERVAL_MS must be 0..10000");
+    let mode=env::var("RPC_READ_MODE").unwrap_or_else(|_|"multicall".into());
+    ensure!(matches!(mode.as_str(),"multicall"|"direct"),"RPC_READ_MODE must be multicall or direct");
+    Ok(Rpc{url:env::var("BASE_RPC_URL").context("set BASE_RPC_URL")?,client:Client::builder().timeout(Duration::from_secs(12)).build()?,permits:Semaphore::new(limit),next_request:Mutex::new(AsyncInstant::now()),spacing:Duration::from_millis(spacing_ms),multicall:mode=="multicall"})
+}
+
 #[tokio::main]
 async fn main()->Result<()>{
     let args:Vec<String>=env::args().skip(1).collect();
+    if args.first().map(String::as_str)==Some("--inventory"){
+        ensure!(args.len()==2,"usage: arbitrage-lab --inventory <lookback-blocks>");
+        let rpc=build_rpc()?;
+        println!("{}",serde_json::to_string_pretty(&inventory(&rpc,args[1].parse()?).await?)?);
+        return Ok(());
+    }
     if args.len()!=2 && args.len()!=3 {
         bail!("usage: arbitrage-lab <auto|assumed-loan-fee-bps> <assumed-all-other-cost-micro-USDC> [poll-seconds]");
     }
@@ -417,18 +512,13 @@ async fn main()->Result<()>{
     let cost:u128=args[1].parse()?;
     let interval=args.get(2).map(|s|s.parse::<u64>()).transpose()?;
     if let Some(s)=interval {ensure!(s>=2,"minimum poll interval 2 seconds");}
-    let limit=concurrency_limit(&env::var("RPC_MAX_IN_FLIGHT").unwrap_or_else(|_|"4".to_owned()))?;
-    let spacing_ms:u64=env::var("RPC_MIN_INTERVAL_MS").unwrap_or_else(|_|"300".into()).parse()?;
-    ensure!(spacing_ms<=10000,"RPC_MIN_INTERVAL_MS must be 0..10000");
-    let mode=env::var("RPC_READ_MODE").unwrap_or_else(|_|"multicall".into());
-    ensure!(matches!(mode.as_str(),"multicall"|"direct"),"RPC_READ_MODE must be multicall or direct");
     let block_selector=env::var("BASE_OBSERVATION_BLOCK").unwrap_or_else(|_|"latest".into());
     if block_selector!="latest"{
         let hex=block_selector.strip_prefix("0x").context("block must be a hex quantity")?;
         ensure!(!hex.is_empty() && u64::from_str_radix(hex,16).is_ok(),"invalid block height");
         ensure!(interval.is_none(),"fixed block requires a single sample");
     }
-    let rpc=Rpc{url:env::var("BASE_RPC_URL").context("set BASE_RPC_URL")?,client:Client::builder().timeout(Duration::from_secs(12)).build()?,permits:Semaphore::new(limit),next_request:Mutex::new(AsyncInstant::now()),spacing:Duration::from_millis(spacing_ms),multicall:mode=="multicall"};
+    let rpc=build_rpc()?;
     let tokens=quote_tokens(&env::var("BASE_QUOTE_TOKENS").unwrap_or_else(|_|WETH.to_owned()))?;
     let enable_v3=match env::var("BASE_ENABLE_V3").unwrap_or_else(|_|"0".into()).as_str(){
         "0"=>false,"1"=>true,_=>bail!("BASE_ENABLE_V3 must be 0 or 1")
@@ -463,5 +553,14 @@ mod tests {
     #[test] fn failed_subcall(){let payload=ethabi::encode(&[Token::Array(vec![Token::Tuple(vec![Token::Bool(false),Token::Bytes(vec![])])])]);assert!(decode_multicall(&format!("0x{}",hex::encode(payload)),1).is_err());}
     #[test] fn v3_quoter_selector_and_arguments(){let (_,data)=v3_quote_call(USDC,WETH,100_000_000,500);assert!(data.starts_with("0xc6a5026a"));assert_eq!(data.len(),10+5*64);assert_eq!(&data[10+3*64..10+4*64],num_word(500));}
     #[test] fn v3_quote_decoder(){let raw=format!("0x{}{}{}{}",num_word(123),num_word(1),num_word(2),num_word(80000));assert_eq!(parse_v3_quote(&raw).unwrap(),(123,80000));assert!(parse_v3_quote("0x").is_err());}
+    #[test] fn inventory_event_parser(){
+        let sig=format!("0x{}",hex::encode(Keccak256::digest(POOL_CREATED.as_bytes())));
+        let pool="0x1111111111111111111111111111111111111111";
+        let log=json!({"address":UNI_V3_FACTORY,"removed":false,"topics":[sig,format!("0x{}",addr_word(WETH)),format!("0x{}",addr_word(USDC)),format!("0x{}",num_word(500))],
+            "data":format!("0x{}{}",num_word(10),addr_word(pool)),"blockNumber":"0x10","blockHash":format!("0x{}","a".repeat(64))});
+        let row=parse_pool_created(&log,&sig,15,20).unwrap();assert_eq!(row["pool"],pool);assert_eq!(row["approved_for_quotes"],false);
+        assert!(parse_pool_created(&log,&sig,17,20).is_err());
+        let mut removed=log;removed["removed"]=json!(true);assert!(parse_pool_created(&removed,&sig,15,20).is_err());
+    }
     #[test] fn invalid_word() {assert!(number("0x",0).is_err());}
 }
