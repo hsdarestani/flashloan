@@ -2,6 +2,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use arbitrage_lab::{net, v2_out};
 use reqwest::Client;
 use futures_util::{stream, StreamExt, TryStreamExt};
+use ethabi::{ParamType, Token};
+use std::str::FromStr;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::Instant as AsyncInstant;
 use serde_json::{json, Value};
@@ -13,6 +15,7 @@ const WETH: &str = "0x4200000000000000000000000000000000000006";
 const UNI: &str = "0x8909dc15e40173ff4699343b6eb8132c65e18ec6";
 const AERO: &str = "0x420dd381b31aef6683db6b902084cb0ffece40da";
 const AAVE_PROVIDER: &str = "0xe20fcbdbffc4dd138ce8b2e6fbb6cb49777ad64d";
+const MULTICALL: &str = "0xca11bde05977b3631167028862be2a173976ca11";
 const ZERO: &str = "0x0000000000000000000000000000000000000000";
 
 fn addr_word(s: &str) -> String { format!("{:0>64}", &s[2..]) }
@@ -31,7 +34,36 @@ fn address(s: &str) -> Result<String> {
     Ok(format!("0x{}", w[24..].to_ascii_lowercase()))
 }
 
-struct Rpc { url: String, client: Client, permits: Semaphore, next_request: Mutex<AsyncInstant>, spacing: Duration }
+type ReadCall = (String, String);
+fn read_call(target:&str,sig:&str,args:&[String])->ReadCall {
+    (target.to_owned(),calldata(sig,args))
+}
+fn encode_multicall(calls:&[ReadCall])->Result<String>{
+    ensure!(!calls.is_empty() && calls.len()<=64,"invalid multicall size");
+    let values=calls.iter().map(|(target,data)|{
+        Ok::<Token,anyhow::Error>(Token::Tuple(vec![
+            Token::Address(ethabi::Address::from_str(target)?),
+            Token::Bool(false),
+            Token::Bytes(hex::decode(data.strip_prefix("0x").context("missing calldata prefix")?)?)
+        ]))
+    }).collect::<Result<Vec<_>>>()?;
+    let selector=Keccak256::digest(b"aggregate3((address,bool,bytes)[])");
+    Ok(format!("0x{}{}",hex::encode(&selector[..4]),hex::encode(ethabi::encode(&[Token::Array(values)]))))
+}
+fn decode_multicall(raw:&str, expected:usize)->Result<Vec<String>>{
+    let bytes=hex::decode(raw.strip_prefix("0x").context("invalid multicall hex")?)?;
+    let decoded=ethabi::decode(&[ParamType::Array(Box::new(ParamType::Tuple(vec![ParamType::Bool,ParamType::Bytes])))],&bytes)?;
+    let Some(Token::Array(items))=decoded.into_iter().next() else {bail!("invalid multicall response")};
+    ensure!(items.len()==expected,"multicall result count mismatch");
+    items.into_iter().map(|item|{
+        let Token::Tuple(v)=item else {bail!("invalid multicall item")};
+        match v.as_slice(){
+            [Token::Bool(true),Token::Bytes(data)]=>Ok(format!("0x{}",hex::encode(data))),
+            _=>bail!("multicall subcall failed")
+        }
+    }).collect()
+}
+struct Rpc { url: String, client: Client, permits: Semaphore, next_request: Mutex<AsyncInstant>, spacing: Duration, multicall: bool }
 impl Rpc {
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
         ensure!(matches!(method, "eth_chainId" | "eth_getBlockByNumber" | "eth_call"), "read-only RPC");
@@ -71,60 +103,74 @@ impl Rpc {
         }
         bail!("RPC retry budget exhausted")
     }
-    async fn call(&self, target: &str, block: &str, sig: &str, args: &[String]) -> Result<String> {
-        let v = self.request("eth_call", json!([{"to":target,"data":calldata(sig,args)},block])).await?;
+    async fn call_data(&self,target:&str,block:&str,data:&str)->Result<String>{
+        let v=self.request("eth_call",json!([{"to":target,"data":data},block])).await?;
         Ok(v.as_str().context("non-string call result")?.to_owned())
+    }
+    async fn many(&self,block:&str,calls:&[ReadCall])->Result<Vec<String>>{
+        if calls.is_empty(){return Ok(Vec::new());}
+        if !self.multicall{
+            return stream::iter(calls.iter()).map(|(target,data)|self.call_data(target,block,data))
+                .buffered(16).try_collect().await;
+        }
+        let mut results=Vec::with_capacity(calls.len());
+        for chunk in calls.chunks(64){
+            let data=encode_multicall(chunk)?;
+            let raw=self.call_data(MULTICALL,block,&data).await?;
+            results.extend(decode_multicall(&raw,chunk.len())?);
+        }
+        Ok(results)
     }
 }
 type Lender = (u128, Option<bool>, Option<u128>, Option<String>);
-async fn lender(rpc: &Rpc, block: &str, assumed_fee: Option<u128>) -> Result<Lender> {
-    if let Some(fee) = assumed_fee { return Ok((fee,None,None,None)); }
-    let (pool,data) = tokio::try_join!(
-        rpc.call(AAVE_PROVIDER,block,"getPool()",&[]),
-        rpc.call(AAVE_PROVIDER,block,"getPoolDataProvider()",&[])
-    )?;
-    let (pool,data) = (address(&pool)?,address(&data)?);
-    ensure!(pool != ZERO && data != ZERO,"missing Aave contracts");
-    let args = [addr_word(USDC)];
-    let (fee,enabled,a_token) = tokio::try_join!(
-        rpc.call(&pool,block,"FLASHLOAN_PREMIUM_TOTAL()",&[]),
-        rpc.call(&data,block,"getFlashLoanEnabled(address)",&args),
-        rpc.call(&data,block,"getReserveTokensAddresses(address)",&args)
-    )?;
-    let fee=number(&fee,0)?;
-    let enabled=number(&enabled,0)?;
-    let a_token=address(&a_token)?;
+async fn lender(rpc:&Rpc,block:&str,assumed_fee:Option<u128>)->Result<Lender>{
+    if let Some(fee)=assumed_fee{return Ok((fee,None,None,None));}
+    let first=rpc.many(block,&[
+        read_call(AAVE_PROVIDER,"getPool()",&[]),
+        read_call(AAVE_PROVIDER,"getPoolDataProvider()",&[])
+    ]).await?;
+    let (pool,data)=(address(&first[0])?,address(&first[1])?);
+    ensure!(pool!=ZERO && data!=ZERO,"missing Aave contracts");
+    let args=[addr_word(USDC)];
+    let second=rpc.many(block,&[
+        read_call(&pool,"FLASHLOAN_PREMIUM_TOTAL()",&[]),
+        read_call(&data,"getFlashLoanEnabled(address)",&args),
+        read_call(&data,"getReserveTokensAddresses(address)",&args)
+    ]).await?;
+    let (fee,enabled,a_token)=(number(&second[0],0)?,number(&second[1],0)?,address(&second[2])?);
     ensure!(enabled<=1 && a_token!=ZERO,"invalid reserve");
-    let balance=number(&rpc.call(USDC,block,"balanceOf(address)",&[addr_word(&a_token)]).await?,0)?;
-    Ok((fee,Some(enabled==1),Some(balance),Some(pool)))
+    let balance=rpc.many(block,&[read_call(USDC,"balanceOf(address)",&[addr_word(&a_token)])]).await?;
+    Ok((fee,Some(enabled==1),Some(number(&balance[0],0)?),Some(pool)))
 }
-async fn pools(rpc: &Rpc, block: &str, token: &str) -> Result<Option<(String,String)>> {
-    let args = [addr_word(USDC),addr_word(token)];
-    let aargs=[args[0].clone(),args[1].clone(),num_word(0)];
-    let (uni,aero)=tokio::try_join!(
-        rpc.call(UNI,block,"getPair(address,address)",&args),
-        rpc.call(AERO,block,"getPool(address,address,bool)",&aargs)
-    )?;
-    let (uni,aero)=(address(&uni)?,address(&aero)?);
-    if uni==ZERO || aero==ZERO {return Ok(None);}
-    ensure!(uni!=aero,"duplicate pool");
-    Ok(Some((uni,aero)))
+async fn pools(rpc:&Rpc,block:&str,tokens:&[String])->Result<Vec<(String,String,String)>>{
+    let mut calls=Vec::new();
+    for token in tokens{
+        let args=[addr_word(USDC),addr_word(token)];
+        calls.push(read_call(UNI,"getPair(address,address)",&args));
+        calls.push(read_call(AERO,"getPool(address,address,bool)",&[args[0].clone(),args[1].clone(),num_word(0)]));
+    }
+    let raw=rpc.many(block,&calls).await?;
+    let mut found=Vec::new();
+    for (token,pair) in tokens.iter().zip(raw.chunks_exact(2)){
+        let (uni,aero)=(address(&pair[0])?,address(&pair[1])?);
+        if uni==ZERO || aero==ZERO{
+            eprintln!("no matching pool pair at block {block}: {token}");
+            continue;
+        }
+        ensure!(uni!=aero,"duplicate pool");
+        found.push((token.clone(),uni,aero));
+    }
+    Ok(found)
 }
-async fn reserves(rpc: &Rpc, block: &str, pool: &str, token: &str) -> Result<(u128,u128)> {
-    let (t0,t1,raw)=tokio::try_join!(
-        rpc.call(pool,block,"token0()",&[]),
-        rpc.call(pool,block,"token1()",&[]),
-        rpc.call(pool,block,"getReserves()",&[])
-    )?;
-    let (t0,t1)=(address(&t0)?,address(&t1)?);
+fn reserve_calls(pool:&str)->Vec<ReadCall>{
+    vec![read_call(pool,"token0()",&[]),read_call(pool,"token1()",&[]),read_call(pool,"getReserves()",&[])]
+}
+fn parse_reserves(raw:&[String],token:&str)->Result<(u128,u128)>{
+    ensure!(raw.len()==3,"invalid reserve response count");
+    let (t0,t1)=(address(&raw[0])?,address(&raw[1])?);
     ensure!((t0==USDC && t1==token)||(t0==token && t1==USDC),"unexpected tokens");
-    let (r0,r1)=(number(&raw,0)?,number(&raw,1)?);
-    ensure!(r0>0 && r1>0,"empty pool");
-    Ok(if t0==USDC {(r0,r1)} else {(r1,r0)})
-}
-async fn aero_quote(rpc:&Rpc, block:&str, pool:&str, amount:u128, token:&str)->Result<u128>{
-    if amount==0 {return Ok(0);}
-    number(&rpc.call(pool,block,"getAmountOut(uint256,address)",&[num_word(amount),addr_word(token)]).await?,0)
+    let (r0,r1)=(number(&raw[2],0)?,number(&raw[2],1)?);
+    Ok(if t0==USDC{(r0,r1)}else{(r1,r0)})
 }
 fn concurrency_limit(value:&str)->Result<usize>{
     let n:usize=value.parse()?;
@@ -141,38 +187,55 @@ fn quote_tokens(input:&str)->Result<Vec<String>>{
     }
     Ok(tokens)
 }
-async fn snapshot(rpc:&Rpc, assumed_fee:Option<u128>, cost:u128, previous:&str, tokens:&[String])->Result<Vec<Value>>{
+async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str)->Result<Vec<Value>>{
     let start=Instant::now();
     ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
-    let b=rpc.request("eth_getBlockByNumber",json!(["latest",false])).await?;
+    let b=rpc.request("eth_getBlockByNumber",json!([block_selector,false])).await?;
     let block=b["number"].as_str().context("missing height")?;
     let hash=b["hash"].as_str().context("missing hash")?;
     let timestamp=b["timestamp"].as_str().context("missing block timestamp")?;
-    if hash==previous {return Ok(Vec::new());}
-    let (fee,lender_enabled,lender_balance,lender_pool)=lender(rpc,block,assumed_fee).await?;
+    if hash==previous{return Ok(Vec::new());}
+    let ((fee,lender_enabled,lender_balance,lender_pool),found)=tokio::try_join!(
+        lender(rpc,block,assumed_fee),pools(rpc,block,tokens)
+    )?;
     ensure!(fee<=10000,"invalid loan premium");
-    let mut rows=Vec::new();
-    for token in tokens {
-    let Some((uni,aero))=pools(rpc,block,token).await? else {
-        eprintln!("no matching pool pair at block {block}: {token}");
-        continue;
-    };
-    let ((ru,rw),_)=tokio::try_join!(reserves(rpc,block,&uni,token),reserves(rpc,block,&aero,token))?;
-    let aero_ref=&aero;
-    let mut quotes:Vec<(u128,u128,u128)>=stream::iter([100u128,500,1000,5000,10000])
-        .map(|size| async move {
+    let calls:Vec<_>=found.iter().flat_map(|(_,uni,aero)|{
+        let mut v=reserve_calls(uni);v.extend(reserve_calls(aero));v
+    }).collect();
+    let raw=rpc.many(block,&calls).await?;
+    let mut markets=Vec::new();
+    for ((token,uni,aero),r) in found.into_iter().zip(raw.chunks_exact(6)){
+        let (ru,rw)=parse_reserves(&r[..3],&token)?;
+        let (au,aw)=parse_reserves(&r[3..],&token)?;
+        if [ru,rw,au,aw].contains(&0){
+            eprintln!("empty pool pair at block {block}: {token}");
+            continue;
+        }
+        markets.push((token,uni,aero,ru,rw));
+    }
+    let mut jobs=Vec::new();
+    let mut quote_calls=Vec::new();
+    for (i,(token,_,aero,ru,rw)) in markets.iter().enumerate(){
+        for size in [100u128,500,1000,5000,10000]{
             let amount=size*1_000_000;
-            let uni_first=v2_out(amount,ru,rw)?;
-            let (aero_first,uni_aero)=tokio::try_join!(
-                aero_quote(rpc,block,aero_ref,amount,USDC),
-                aero_quote(rpc,block,aero_ref,uni_first,token)
-            )?;
-            let aero_uni=if aero_first==0 {0} else {v2_out(aero_first,rw,ru)?};
-            Ok::<_,anyhow::Error>((amount,uni_aero,aero_uni))
-        }).buffer_unordered(5).try_collect().await?;
-    quotes.sort_unstable_by_key(|q|q.0);
-    for (amount,uni_aero,aero_uni) in quotes {
-        for (route,returned) in [("uni-aero",uni_aero),("aero-uni",aero_uni)] {
+            let uni_first=v2_out(amount,*ru,*rw)?;
+            let index=quote_calls.len();
+            quote_calls.push(read_call(aero,"getAmountOut(uint256,address)",&[num_word(amount),addr_word(USDC)]));
+            let second=if uni_first==0{None}else{
+                quote_calls.push(read_call(aero,"getAmountOut(uint256,address)",&[num_word(uni_first),addr_word(token)]));
+                Some(index+1)
+            };
+            jobs.push((i,amount,index,second));
+        }
+    }
+    let quotes=rpc.many(block,&quote_calls).await?;
+    let mut rows=Vec::new();
+    for (i,amount,first,second) in jobs{
+        let (token,uni,aero,ru,rw)=&markets[i];
+        let aero_first=number(&quotes[first],0)?;
+        let uni_aero=match second{Some(index)=>number(&quotes[index],0)?,None=>0};
+        let aero_uni=if aero_first==0{0}else{v2_out(aero_first,*rw,*ru)?};
+        for (route,returned) in [("uni-aero",uni_aero),("aero-uni",aero_uni)]{
             let estimate=net(amount,returned,fee,cost)?;
             rows.push(json!({"chain_id":8453,"block":block,"block_hash":hash,"block_timestamp":timestamp,"route":route,
                 "uni_pool":uni,"aero_pool":aero,"quote_token":token,"amount_micro_usdc":amount.to_string(),
@@ -184,12 +247,14 @@ async fn snapshot(rpc:&Rpc, assumed_fee:Option<u128>, cost:u128, previous:&str, 
                 "positive_estimate":estimate>0,"execution_verified":false,"kind":"quote_only_not_execution"}));
         }
     }
-    }
     ensure!(!rows.is_empty(),"no matching configured pools");
     let check=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
     ensure!(check["hash"]==json!(hash),"block changed during sampling");
     let latency=start.elapsed().as_millis().to_string();
-    for row in &mut rows {row["sample_latency_ms"]=json!(latency);}
+    for row in &mut rows{
+        row["sample_latency_ms"]=json!(latency);
+        row["read_mode"]=json!(if rpc.multicall{"multicall"}else{"direct"});
+    }
     Ok(rows)
 }
 #[tokio::main]
@@ -206,11 +271,19 @@ async fn main()->Result<()>{
     let limit=concurrency_limit(&env::var("RPC_MAX_IN_FLIGHT").unwrap_or_else(|_|"4".to_owned()))?;
     let spacing_ms:u64=env::var("RPC_MIN_INTERVAL_MS").unwrap_or_else(|_|"300".into()).parse()?;
     ensure!(spacing_ms<=10000,"RPC_MIN_INTERVAL_MS must be 0..10000");
-    let rpc=Rpc{url:env::var("BASE_RPC_URL").context("set BASE_RPC_URL")?,client:Client::builder().timeout(Duration::from_secs(12)).build()?,permits:Semaphore::new(limit),next_request:Mutex::new(AsyncInstant::now()),spacing:Duration::from_millis(spacing_ms)};
+    let mode=env::var("RPC_READ_MODE").unwrap_or_else(|_|"multicall".into());
+    ensure!(matches!(mode.as_str(),"multicall"|"direct"),"RPC_READ_MODE must be multicall or direct");
+    let block_selector=env::var("BASE_OBSERVATION_BLOCK").unwrap_or_else(|_|"latest".into());
+    if block_selector!="latest"{
+        let hex=block_selector.strip_prefix("0x").context("block must be a hex quantity")?;
+        ensure!(!hex.is_empty() && u64::from_str_radix(hex,16).is_ok(),"invalid block height");
+        ensure!(interval.is_none(),"fixed block requires a single sample");
+    }
+    let rpc=Rpc{url:env::var("BASE_RPC_URL").context("set BASE_RPC_URL")?,client:Client::builder().timeout(Duration::from_secs(12)).build()?,permits:Semaphore::new(limit),next_request:Mutex::new(AsyncInstant::now()),spacing:Duration::from_millis(spacing_ms),multicall:mode=="multicall"};
     let tokens=quote_tokens(&env::var("BASE_QUOTE_TOKENS").unwrap_or_else(|_|WETH.to_owned()))?;
     let mut previous=String::new();
     loop {
-        match snapshot(&rpc,fee,cost,&previous,&tokens).await {
+        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector).await {
             Ok(rows) if !rows.is_empty()=>{
                 let hash=rows[0]["block_hash"].as_str().context("missing hash")?;
                 for row in &rows {println!("{row}");}
@@ -229,5 +302,8 @@ mod tests {
     #[test] fn abi_selector() {assert_eq!(calldata("token0()",&[]),"0x0dfe1681");}
     #[test] fn concurrency_bounds(){assert_eq!(concurrency_limit("4").unwrap(),4);assert!(concurrency_limit("0").is_err());assert!(concurrency_limit("17").is_err());}
     #[test] fn token_config(){assert_eq!(quote_tokens(&format!("{WETH},{WETH}")).unwrap(),vec![WETH.to_owned()]);assert!(quote_tokens(USDC).is_err());assert!(quote_tokens("invalid").is_err());assert!(quote_tokens(ZERO).is_err());}
+    #[test] fn multicall_encoding(){let call=read_call(UNI,"token0()",&[]);let encoded=encode_multicall(&[call]).unwrap();assert!(encoded.starts_with("0x82ad56cb"));}
+    #[test] fn multicall_decoding(){let payload=ethabi::encode(&[Token::Array(vec![Token::Tuple(vec![Token::Bool(true),Token::Bytes(vec![1,2])])])]);let raw=format!("0x{}",hex::encode(payload));assert_eq!(decode_multicall(&raw,1).unwrap(),vec!["0x0102"]);assert!(decode_multicall(&raw,2).is_err());}
+    #[test] fn failed_subcall(){let payload=ethabi::encode(&[Token::Array(vec![Token::Tuple(vec![Token::Bool(false),Token::Bytes(vec![])])])]);assert!(decode_multicall(&format!("0x{}",hex::encode(payload)),1).is_err());}
     #[test] fn invalid_word() {assert!(number("0x",0).is_err());}
 }
