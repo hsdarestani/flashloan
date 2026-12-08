@@ -18,7 +18,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        concurrency: [1, 4]
     env:
+      RPC_MAX_IN_FLIGHT: ${{ matrix.concurrency }}
       BASE_RPC_URL: https://mainnet.base.org
     steps:
       - uses: actions/checkout@v4
@@ -27,9 +32,9 @@ jobs:
       - name: Read one Base snapshot
         run: |
           timeout 180 target/debug/arbitrage-lab auto 500000 > smoke.jsonl
-          jq -es 'length == 10 and (map(.block_hash) | unique | length) == 1 and (map([.route,.amount_micro_usdc]) | unique | length) == 10 and all(.[]; .chain_id == 8453 and .loan_fee_source == "aave_onchain" and (.aave_flash_enabled | type) == "boolean" and (.aave_reserve_token_balance_micro_usdc | type) == "string" and .execution_verified == false and .kind == "quote_only_not_execution")' smoke.jsonl
+          jq -es 'length == 10 and (map(.block_hash) | unique | length) == 1 and (map([.route,.amount_micro_usdc]) | unique | length) == 10 and all(.[]; .chain_id == 8453 and .loan_fee_source == "aave_onchain" and (.aave_flash_enabled | type) == "boolean" and (.aave_reserve_token_balance_micro_usdc | type) == "string" and (.block_timestamp | type) == "string" and .execution_verified == false and .kind == "quote_only_not_execution")' smoke.jsonl
       - uses: actions/upload-artifact@v4
         with:
-          name: base-smoke-observations
+          name: base-smoke-observations-${{ matrix.concurrency }}
           path: smoke.jsonl
           retention-days: 7
