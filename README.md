@@ -1,4 +1,4 @@
-# Arbitrage Lab — Rust V0.3
+# Arbitrage Lab — Rust V0.4 preview
 
 Read-only Base mainnet research. No wallet, signer, transaction submission, deployed contract or live trading.
 
@@ -16,14 +16,17 @@ cargo run --release -- auto 500000 5 > observations.jsonl
 Arguments: `auto` reads the Aave flash premium at the quote block (or supply an explicitly assumed fee in basis points), assumed combined other costs in micro-USDC, optional polling interval in seconds. Auto mode resolves Aave contracts via the official Base addresses provider and records the flash-enabled flag and USDC balance of the reserve aToken. The basic lender screen is not proof of available flash liquidity or execution; protocol restrictions, virtual balances, paused reserves and all actual execution costs still require atomic simulation. Example costs are **hypothetical**; verify the actual lender premium, liquidity, gas, L1 data and inclusion costs before interpreting any net result. Use a dedicated RPC for sustained collection. Keep credentials outside Git.
 
 ## Current scope
-- USDC/WETH round trips between Uniswap V2 and Aerodrome volatile pools.
+- USDC round trips against configurable token addresses between Uniswap V2 and Aerodrome volatile pools. Default WETH; set BASE_QUOTE_TOKENS to a comma-separated allowlist of up to 32 reviewed Base token addresses. Factories discover matching pools at the observation block; missing pairs are logged and skipped. A failed RPC or empty pool rejects the snapshot rather than silently reporting incomplete results. Coverage of additional tokens is not yet verified.
 - Factory discovery and token/liquidity checks. Both trade directions and five sizes.
 - Block-pinned calls, block hash recheck, checked integer arithmetic, JSONL output.
 - Consecutive duplicate block suppression within one run; durable deduplication and reorg reconciliation still required.
 - RPC method allowlist prohibits transaction submission.
-- Tokio async HTTP polling, parallel independent RPC calls and bounded in-flight concurrency. Set `RPC_MAX_IN_FLIGHT` (1–16, default 4; lower it for rate-limited RPCs). Repeated latest hashes skip expensive quote calls. No WebSocket yet; not a production low-latency searcher.
+- Tokio async HTTP polling, parallel independent RPC calls and bounded in-flight concurrency. Set `RPC_MAX_IN_FLIGHT` (1–16, default 4; lower it for rate-limited RPCs). Repeated latest hashes skip expensive quote calls. Shared request pacing via RPC_MIN_INTERVAL_MS (default 300 ms) and bounded exponential retries address HTTP 429/5xx and transport failures. Numeric Retry-After is respected for delays up to 60 seconds; longer cooldowns are rejected. No WebSocket yet; not a production low-latency searcher.
 
 Results are quote estimates, not atomic simulations, executable opportunities or realized profit. Cost inputs and candidate counts must not be presented as evidence of earnings.
+
+## Server deployment
+See [deploy/README.md](deploy/README.md) for a hardened systemd service and configuration. No remote installation has been performed.
 
 ## Evidence roadmap
 1. Compile/test and verify live RPC/pools; record coverage and failures.
