@@ -115,8 +115,21 @@ jobs:
           timeout 240 target/release/arbitrage-lab auto 500000 > v3.jsonl
           jq -es '([.[]|select(.kind=="quote_only_not_execution")]|length)==10 and ([.[]|select(.kind=="v3_quote_only_not_execution")]|length)==40 and (map(.block_hash)|unique|length)==1 and all(.[]; .chain_id==8453 and .execution_verified==false) and (all(.[]|select(.kind=="v3_quote_only_not_execution"); (.uni_pool != .uni_v3_pool) and (.v3_fee_hundredths_bps|IN(100,500,3000,10000)) and (.route|IN("univ3-univ2","univ2-univ3")) and (.v3_quoter_gas_units|type)=="string"))' v3.jsonl
           jq -cs '{v3_rows:([.[]|select(.kind=="v3_quote_only_not_execution")]|length),v3_pools:([.[]|select(.kind=="v3_quote_only_not_execution")|.uni_v3_pool]|unique|length),fee_tiers:([.[]|select(.kind=="v3_quote_only_not_execution")|.v3_fee_hundredths_bps]|unique),latency_ms:.[0].sample_latency_ms}' v3.jsonl
+      - name: Validate opt-in V3 and Aerodrome cross-venue routes
+        env:
+          BASE_ENABLE_V3_AERO: 1
+        run: |
+          set -euo pipefail
+          timeout 240 target/release/arbitrage-lab auto 500000 > cross.jsonl
+          jq -es '([.[]|select(.kind=="quote_only_not_execution")]|length)==10 and ([.[]|select(.kind=="v3_quote_only_not_execution")]|length)==40 and ([.[]|select(.kind=="v3_aero_quote_only_not_execution")]|length)==40 and (map(.block_hash)|unique|length)==1 and all(.[]; .execution_verified==false) and all(.[]|select(.kind=="v3_aero_quote_only_not_execution"); (.aero_pool!=.uni_v3_pool) and (.route|IN("univ3-aero","aero-univ3")))' cross.jsonl
+          target/release/evidence_report < cross.jsonl > cross-evidence.json
+          jq -e '.unique_rows==90 and .actual_trades==0 and .execution_verified==false' cross-evidence.json
+          cat cross-evidence.json
       - uses: actions/upload-artifact@v4
         with:
           name: v3-read-only-observations
-          path: v3.jsonl
+          path: |
+            v3.jsonl
+            cross.jsonl
+            cross-evidence.json
           retention-days: 7
