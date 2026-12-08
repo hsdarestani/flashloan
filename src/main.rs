@@ -205,7 +205,7 @@ fn parse_v3_quote(raw:&str)->Result<(u128,u128)>{
     ensure!(amount>0 && gas>0,"empty V3 quote");
     Ok((amount,gas))
 }
-async fn v3_rows(rpc:&Rpc,block:&str,markets:&[Market],base_rows:&[Value])->Result<Vec<Value>>{
+async fn v3_rows(rpc:&Rpc,block:&str,markets:&[Market],base_rows:&[Value],enable_cross:bool)->Result<Vec<Value>>{
     let mut discovery=Vec::new();
     for (token,_,_,_,_) in markets{
         for tier in V3_TIERS{
@@ -251,6 +251,7 @@ async fn v3_rows(rpc:&Rpc,block:&str,markets:&[Market],base_rows:&[Value])->Resu
     }
     // Quoter calls can be computationally expensive. Limit each aggregate to eight
     // calls, and isolate failures instead of discarding other valid quotes.
+    let mut cross_jobs=Vec::new();
     for batch in jobs.chunks(4){
         let calls:Vec<_>=batch.iter().flat_map(|job|[job.8.clone(),job.9.clone()]).collect();
         let results=match rpc.many(block,&calls).await{
@@ -266,9 +267,20 @@ async fn v3_rows(rpc:&Rpc,block:&str,markets:&[Market],base_rows:&[Value])->Resu
                 let (mid,gas_first)=parse_v3_quote(pair[0].as_deref().context("missing first quote")?)?;
                 let v3_first=v2_out(mid,*rw,*ru)?;
                 let (v2_first,gas_second)=parse_v3_quote(pair[1].as_deref().context("missing second quote")?)?;
-                Ok((v3_first,gas_first,v2_first,gas_second))
+                Ok((v3_first,gas_first,v2_first,gas_second,mid))
             })();
-            let (v3_first,gas_first,v2_first,gas_second)=match parsed{Ok(v)=>v,Err(e)=>{quote_failures+=1;eprintln!("V3 invalid quote group {block} {pool} {tier}: {e}");continue;}};
+            let (v3_first,gas_first,v2_first,gas_second,mid)=match parsed{Ok(v)=>v,Err(e)=>{quote_failures+=1;eprintln!("V3 invalid quote group {block} {pool} {tier}: {e}");continue;}};
+            if enable_cross{
+                let token=base["quote_token"].as_str().context("missing token")?;
+                let aero=base["aero_pool"].as_str().context("missing Aerodrome pool")?;
+                ensure!(aero!=pool,"duplicate V3/Aerodrome pool");
+                let aero_mid:u128=base["aero_first_out_raw"].as_str().context("missing Aerodrome first leg")?.parse()?;
+                if aero_mid>0 && mid>0{
+                    cross_jobs.push((base.clone(),pool.clone(),*tier,*amount,*fee,*cost,gas_first,
+                        read_call(aero,"getAmountOut(uint256,address)",&[num_word(mid),addr_word(token)]),
+                        v3_quote_call(token,USDC,aero_mid,*tier)));
+                }
+            }
             for (route,returned,gas) in [("univ3-univ2",v3_first,gas_first),("univ2-univ3",v2_first,gas_second)]{
                 let estimate=net(*amount,returned,*fee,*cost)?;
                 let mut row=base.clone();
@@ -286,11 +298,41 @@ async fn v3_rows(rpc:&Rpc,block:&str,markets:&[Market],base_rows:&[Value])->Resu
             }
         }
     }
-    eprintln!("V3_COVERAGE {}",json!({"block":block,"discovered_pools":discovered,"missing_pools":missing,"inactive_pools":inactive,"failed_quote_groups":quote_failures,"quote_rows":out.len()}));
+    let mut cross_rows=0;
+    let mut cross_failed_groups=0;
+    for batch in cross_jobs.chunks(4){
+        let calls:Vec<_>=batch.iter().flat_map(|job|[job.7.clone(),job.8.clone()]).collect();
+        let results=match rpc.many(block,&calls).await{
+            Ok(values)=>values,
+            Err(e)=>{cross_failed_groups+=batch.len();eprintln!("V3/Aerodrome batch excluded {block}: {e}");continue;}
+        };
+        for (job,pair) in batch.iter().zip(results.chunks_exact(2)){
+            let (base,pool,tier,amount,fee,cost,gas_first,_,_)=job;
+            let parsed=(||->Result<_>{Ok((number(&pair[0],0)?,parse_v3_quote(&pair[1])?))})();
+            let (v3_first,(aero_first,gas_second))=match parsed{Ok(v)=>v,Err(e)=>{cross_failed_groups+=1;eprintln!("V3/Aerodrome quote excluded {block}: {e}");continue;}};
+            for (route,returned,gas) in [("univ3-aero",v3_first,*gas_first),("aero-univ3",aero_first,gas_second)]{
+                let estimate=net(*amount,returned,*fee,*cost)?;
+                let mut row=base.clone();
+                row.as_object_mut().context("invalid base row")?.remove("uni_pool");
+                row["route"]=json!(route);
+                row["kind"]=json!("v3_aero_quote_only_not_execution");
+                row["uni_v3_pool"]=json!(pool);
+                row["v3_fee_hundredths_bps"]=json!(tier);
+                row["v3_quoter_gas_units"]=json!(gas.to_string());
+                row["returned_micro_usdc"]=json!(returned.to_string());
+                row["modeled_net_micro_usdc"]=json!(estimate.to_string());
+                row["positive_estimate"]=json!(estimate>0);
+                row["execution_verified"]=json!(false);
+                out.push(row);cross_rows+=1;
+            }
+        }
+    }
+    if enable_cross{eprintln!("V3_AERO_COVERAGE {}",json!({"block":block,"quote_rows":cross_rows,"failed_groups":cross_failed_groups}));}
+    eprintln!("V3_COVERAGE {}",json!({"block":block,"discovered_pools":discovered,"missing_pools":missing,"inactive_pools":inactive,"failed_quote_groups":quote_failures,"quote_rows":out.len()-cross_rows}));
     Ok(out)
 }
 
-async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str,enable_v3:bool)->Result<Vec<Value>>{
+async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str,enable_v3:bool,enable_cross:bool)->Result<Vec<Value>>{
     let start=Instant::now();
     ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
     let b=rpc.request("eth_getBlockByNumber",json!([block_selector,false])).await?;
@@ -341,7 +383,7 @@ async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,toke
         for (route,returned) in [("uni-aero",uni_aero),("aero-uni",aero_uni)]{
             let estimate=net(amount,returned,fee,cost)?;
             rows.push(json!({"chain_id":8453,"block":block,"block_hash":hash,"block_timestamp":timestamp,"route":route,
-                "uni_pool":uni,"aero_pool":aero,"quote_token":token,"amount_micro_usdc":amount.to_string(),
+                "uni_pool":uni,"aero_pool":aero,"quote_token":token,"amount_micro_usdc":amount.to_string(),"aero_first_out_raw":aero_first.to_string(),
                 "returned_micro_usdc":returned.to_string(),"loan_fee_bps":fee.to_string(),"loan_fee_source":if assumed_fee.is_some(){"assumed"}else{"aave_onchain"},
                 "aave_pool":lender_pool,"aave_flash_enabled":lender_enabled,
                 "aave_reserve_token_balance_micro_usdc":lender_balance.map(|v|v.to_string()),
@@ -352,7 +394,7 @@ async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,toke
     }
     ensure!(!rows.is_empty(),"no matching configured pools");
     if enable_v3{
-        let v3=v3_rows(rpc,block,&markets,&rows).await?;
+        let v3=v3_rows(rpc,block,&markets,&rows,enable_cross).await?;
         rows.extend(v3);
     }
     let check=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
@@ -391,9 +433,13 @@ async fn main()->Result<()>{
     let enable_v3=match env::var("BASE_ENABLE_V3").unwrap_or_else(|_|"0".into()).as_str(){
         "0"=>false,"1"=>true,_=>bail!("BASE_ENABLE_V3 must be 0 or 1")
     };
+    let enable_cross=match env::var("BASE_ENABLE_V3_AERO").unwrap_or_else(|_|"0".into()).as_str(){
+        "0"=>false,"1"=>true,_=>bail!("BASE_ENABLE_V3_AERO must be 0 or 1")
+    };
+    ensure!(!enable_cross || enable_v3,"V3/Aerodrome requires BASE_ENABLE_V3=1");
     let mut previous=String::new();
     loop {
-        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector,enable_v3).await {
+        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector,enable_v3,enable_cross).await {
             Ok(rows) if !rows.is_empty()=>{
                 let hash=rows[0]["block_hash"].as_str().context("missing hash")?;
                 for row in &rows {println!("{row}");}
