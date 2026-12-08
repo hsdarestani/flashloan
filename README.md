@@ -1,4 +1,4 @@
-# Arbitrage Lab — Rust V0.4.1 preview
+# Arbitrage Lab — Rust V0.5 preview
 
 Read-only Base mainnet research. No wallet, signer, transaction submission, deployed contract or live trading.
 
@@ -27,7 +27,13 @@ Arguments: `auto` reads the Aave flash premium at the quote block (or supply an 
 Results are quote estimates, not atomic simulations, executable opportunities or realized profit. Cost inputs and candidate counts must not be presented as evidence of earnings.
 
 ## Server deployment
-See [deploy/README.md](deploy/README.md) for a hardened systemd service and configuration. The previous V0.4 collector was installed on the BeOnMeet server as an isolated service; V0.4.1 requires its own CI and guarded rollout.
+See [deploy/README.md](deploy/README.md) for a hardened systemd service and configuration. The previous V0.4 collector was installed on the BeOnMeet server as an isolated service; V0.4.1 passed CI and was installed on the BeOnMeet server; the opt-in V3 preview is not deployed.
+
+## Experimental Uniswap V3 coverage
+
+Set `BASE_ENABLE_V3=1` for opt-in Uniswap V3 research. The normal collector mode remains unchanged by default. Factory discovery checks four fee tiers (100, 500, 3000, 10000 millionths, equivalent to 1, 5, 30 and 100 bps), verifies token addresses and pool fee, and screens active liquidity. For each existing V2/Aerodrome matched token, the engine quotes V2/V3 round trips in both directions. QuoterV2 is invoked via eth_call only; no transaction submission is supported. Quote failures and coverage are logged separately.
+
+V3 rows have a distinct kind (`v3_quote_only_not_execution`) and must not be mixed into older two-DEX audit counts. The V3 quoter gas field is the quoter estimate for one leg, not actual execution cost. A quote may not prove complete fill or atomic execution. The cost model is still assumed; validate through atomic simulation. V3/Aerodrome routes, V3/V3 routes, additional tokens lacking the legacy matching pair, and Slipstream remain future work.
 
 ## Evidence roadmap
 1. Compile/test and verify live RPC/pools; record coverage and failures.
@@ -48,5 +54,7 @@ CI samples Base using the public RPC and checks ten quote-only rows in multicall
 - https://aave.com/docs/aave-v3/smart-contracts/pool
 - https://developers.circle.com/stablecoins/usdc-contract-addresses
 - https://www.multicall3.com/abi
+- https://developers.uniswap.org/docs/protocols/v3/deployments/v3-base-deployments
+- https://github.com/Uniswap/v3-periphery/blob/main/contracts/interfaces/IQuoterV2.sol
 - https://www.coinbase.com/cbbtc
 - https://www.circle.com/blog/usdc-now-available-natively-on-base
