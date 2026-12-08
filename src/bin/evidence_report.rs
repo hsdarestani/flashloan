@@ -20,16 +20,17 @@ fn parse(v:&Value)->Result<Quote>{
     ensure!(v["chain_id"]==json!(8453) && v["execution_verified"]==json!(false),"not a Base quote-only record");
     let kind=field(v,"kind")?;
     let route=field(v,"route")?;
-    let other=match (kind,route){
-        ("quote_only_not_execution","uni-aero"|"aero-uni")=>"aero_pool",
-        ("v3_quote_only_not_execution","univ3-univ2"|"univ2-univ3")=>"uni_v3_pool",
+    let (first,other)=match (kind,route){
+        ("quote_only_not_execution","uni-aero"|"aero-uni")=>("uni_pool","aero_pool"),
+        ("v3_quote_only_not_execution","univ3-univ2"|"univ2-univ3")=>("uni_pool","uni_v3_pool"),
+        ("v3_aero_quote_only_not_execution","univ3-aero"|"aero-univ3")=>("aero_pool","uni_v3_pool"),
         _=>bail!("unsupported quote kind or route")
     };
     let hash=field(v,"block_hash")?;
     ensure!(hash.len()==66 && hash.starts_with("0x") && hash[2..].bytes().all(|b|b.is_ascii_hexdigit()),"invalid block hash");
     let height=u64::from_str_radix(field(v,"block")?.strip_prefix("0x").context("invalid height")?,16)?;
     let q=Quote{height,hash:hash.to_ascii_lowercase(),token:address(v,"quote_token")?,
-        pool_a:address(v,"uni_pool")?,pool_b:address(v,other)?,route:route.to_owned(),
+        pool_a:address(v,first)?,pool_b:address(v,other)?,route:route.to_owned(),
         amount:field(v,"amount_micro_usdc")?.parse()?,returned:field(v,"returned_micro_usdc")?.parse()?,
         bps:field(v,"loan_fee_bps")?.parse()?,cost:field(v,"assumed_other_cost_micro_usdc")?.parse()?,
         eligible:v["passes_basic_lender_screen"]==json!(true) && v["loan_fee_source"]==json!("aave_onchain")};
@@ -121,6 +122,13 @@ mod tests{
     #[test]fn rejects_inconsistent_estimate(){
         let mut r=row(1_000_000,1_100_500,&hash("a"));r["modeled_net_micro_usdc"]=json!("999999");
         assert!(run(&[r]).is_err());
+    }
+    #[test]fn cross_venue_schema(){
+        let mut r=row(1_000_000,1_100_500,&hash("a"));
+        r["kind"]=json!("v3_aero_quote_only_not_execution");r["route"]=json!("aero-univ3");
+        r["uni_v3_pool"]=json!(format!("0x{}","4".repeat(40)));
+        r.as_object_mut().unwrap().remove("uni_pool");
+        assert_eq!(run(&[r]).unwrap()["eligible_rows"],1);
     }
     #[test]fn excludes_assumed_lender_fee(){
         let mut r=row(1_000_000,1_100_500,&hash("a"));r["loan_fee_source"]=json!("assumed");
