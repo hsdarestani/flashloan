@@ -670,6 +670,84 @@ async fn configured_inventory(rpc:&Rpc,tokens:&[String])->Result<Value>{
         "note":"USDC balance is a coarse screen, not executable liquidity or TVL; V3 balances may be outside the active price range. Inventory only; no automatic quote admission."}))
 }
 
+// Official Base Slipstream factory deployments (Aerodrome upstream README).
+const SLIPSTREAM_FACTORIES:[&str;3]=[
+    "0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a",
+    "0xade65c38cd4849adba595a4323a8c7ddfe89716a",
+    "0xf8f2eb4940cfe7d13603dddd87f123820fc061ef"
+];
+fn parse_tick_spacings(raw:&str)->Result<Vec<u128>>{
+    let bytes=hex::decode(raw.strip_prefix("0x").context("invalid spacing hex")?)?;
+    let decoded=ethabi::decode(&[ParamType::Array(Box::new(ParamType::Int(24)))],&bytes)?;
+    let Some(Token::Array(items))=decoded.into_iter().next() else{bail!("invalid spacing array")};
+    ensure!(!items.is_empty() && items.len()<=32,"invalid spacing count");
+    let mut out=Vec::new();
+    for item in items{
+        let Token::Int(n)=item else{bail!("invalid spacing item")};
+        ensure!(!n.is_zero() && n<=8_388_607u64.into(),"invalid positive tick spacing");
+        let v=n.low_u64() as u128;
+        ensure!(!out.contains(&v),"duplicate tick spacing");
+        out.push(v);
+    }
+    out.sort_unstable();Ok(out)
+}
+async fn slipstream_inventory(rpc:&Rpc,tokens:&[String])->Result<Value>{
+    use std::collections::{BTreeMap,BTreeSet};
+    ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
+    let head=rpc.request("eth_getBlockByNumber",json!(["latest",false])).await?;
+    let height=quantity(head["number"].as_str().context("missing head")?)?;
+    let block=format!("0x{:x}",height.checked_sub(100).context("head too low")?);
+    let anchor=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
+    let hash=anchor["hash"].as_str().context("missing block hash")?;
+    let calls:Vec<_>=SLIPSTREAM_FACTORIES.iter().map(|f|read_call(f,"tickSpacings()",&[])).collect();
+    let raw=rpc.many(&block,&calls).await?;
+    let mut calls=Vec::new();let mut specs=Vec::new();let mut factory_report=Vec::new();
+    for (factory,raw) in SLIPSTREAM_FACTORIES.iter().zip(raw.iter()){
+        let spacings=parse_tick_spacings(raw)?;
+        factory_report.push(json!({"factory":factory,"tick_spacings":spacings}));
+        for token in tokens{
+            for &spacing in &spacings{
+                calls.push(read_call(factory,"getPool(address,address,int24)",&[addr_word(USDC),addr_word(token),num_word(spacing)]));
+                specs.push((*factory,token.clone(),spacing));
+            }
+        }
+    }
+    let slots=specs.len();
+    let raw=rpc.many(&block,&calls).await?;
+    let mut found:BTreeMap<String,(String,u128,BTreeSet<String>)>=BTreeMap::new();
+    for ((factory,token,spacing),value) in specs.into_iter().zip(raw.iter()){
+        let pool=address(value)?;
+        if pool==ZERO{continue;}
+        let entry=found.entry(pool).or_insert_with(||(token.clone(),spacing,BTreeSet::new()));
+        ensure!(entry.0==token && entry.1==spacing,"conflicting factory mappings");
+        entry.2.insert(factory.to_owned());
+    }
+    let mut metadata=Vec::new();
+    for pool in found.keys(){
+        metadata.extend([read_call(pool,"token0()",&[]),read_call(pool,"token1()",&[]),read_call(pool,"tickSpacing()",&[]),read_call(pool,"liquidity()",&[]),read_call(USDC,"balanceOf(address)",&[addr_word(pool)])]);
+    }
+    let raw=rpc.many(&block,&metadata).await?;
+    let mut rows=Vec::new();
+    for ((pool,(token,spacing,factories)),fields) in found.into_iter().zip(raw.chunks_exact(5)){
+        let a=address(&fields[0])?;let b=address(&fields[1])?;
+        ensure!((a==USDC && b==token)||(b==USDC && a==token),"Slipstream pool token mismatch");
+        ensure!(number(&fields[2],0)?==spacing,"Slipstream pool spacing mismatch");
+        let liquidity=number(&fields[3],0)?;
+        let balance=number(&fields[4],0)?;
+        rows.push(json!({"pool":pool,"quote_token":token,"tick_spacing":spacing.to_string(),"factories":factories,
+            "active_liquidity_raw":liquidity.to_string(),"usdc_balance_micro":balance.to_string(),
+            "nonzero_liquidity_screen":liquidity>0,"balance_screen_1000_usdc":liquidity>0 && balance>=1_000_000_000,
+            "inventory_only":true,"approved_for_quotes":false}));
+    }
+    let check=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
+    ensure!(check["hash"]==json!(hash),"inventory anchor changed");
+    Ok(json!({"chain_id":8453,"block":block,"block_hash":hash,"requested_tokens":tokens.len(),"factory_slots_checked":slots,
+        "factories":factory_report,"distinct_pools":rows.len(),"nonzero_liquidity_pools":rows.iter().filter(|r|r["nonzero_liquidity_screen"]==json!(true)).count(),
+        "pools_passing_1000_usdc_balance_screen":rows.iter().filter(|r|r["balance_screen_1000_usdc"]==json!(true)).count(),
+        "factory_mapping_verified":true,"inventory_only":true,"execution_verified":false,"actual_trades":0,"pools":rows,
+        "note":"Tick spacing is not a fixed fee. Balances are not executable depth. Inventory only."}))
+}
+
 fn build_rpc()->Result<Rpc>{
     let limit=concurrency_limit(&env::var("RPC_MAX_IN_FLIGHT").unwrap_or_else(|_|"4".to_owned()))?;
     let spacing_ms:u64=env::var("RPC_MIN_INTERVAL_MS").unwrap_or_else(|_|"300".into()).parse()?;
@@ -682,6 +760,13 @@ fn build_rpc()->Result<Rpc>{
 #[tokio::main]
 async fn main()->Result<()>{
     let args:Vec<String>=env::args().skip(1).collect();
+    if args.first().map(String::as_str)==Some("--inventory-slipstream"){
+        ensure!(args.len()==2,"usage: arbitrage-lab --inventory-slipstream <comma-separated-token-addresses>");
+        let tokens=quote_tokens(&args[1])?;
+        let rpc=build_rpc()?;
+        println!("{}",serde_json::to_string_pretty(&slipstream_inventory(&rpc,&tokens).await?)?);
+        return Ok(());
+    }
     if args.first().map(String::as_str)==Some("--inventory-configured"){
         ensure!(args.len()==2,"usage: arbitrage-lab --inventory-configured <comma-separated-token-addresses>");
         let tokens=quote_tokens(&args[1])?;
@@ -772,6 +857,12 @@ mod tests {
         assert!(lagged_height(1000,101).is_err());
         assert!(retryable_rpc_error(&json!({"code":-32001,"message":"header not found"})));
         assert!(!retryable_rpc_error(&json!({"code":-32001,"message":"unknown resource"})));
+    }
+    #[test] fn slipstream_tick_spacing_decode(){
+        let encode=|items:Vec<Token>|format!("0x{}",hex::encode(ethabi::encode(&[Token::Array(items)])));
+        assert_eq!(parse_tick_spacings(&encode(vec![Token::Int(100u64.into()),Token::Int(1u64.into())])).unwrap(),vec![1,100]);
+        assert!(parse_tick_spacings(&encode(vec![Token::Int(0u64.into())])).is_err());
+        assert!(parse_tick_spacings(&encode(vec![Token::Int(1u64.into()),Token::Int(1u64.into())])).is_err());
     }
     #[test] fn invalid_word() {assert!(number("0x",0).is_err());}
 }
