@@ -4,6 +4,9 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: flashloan-ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -20,6 +23,7 @@ jobs:
     needs: test
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         concurrency: [1, 4]
     env:
@@ -43,7 +47,7 @@ jobs:
 
   multicall-parity:
     runs-on: ubuntu-latest
-    needs: test
+    needs: live-smoke
     timeout-minutes: 10
     env:
       BASE_RPC_URL: https://mainnet.base.org
@@ -97,7 +101,7 @@ jobs:
 
   v3-live-smoke:
     runs-on: ubuntu-latest
-    needs: test
+    needs: multicall-parity
     timeout-minutes: 10
     env:
       BASE_RPC_URL: https://mainnet.base.org
@@ -136,23 +140,47 @@ jobs:
 
   pool-inventory:
     runs-on: ubuntu-latest
-    needs: test
+    needs: configured-pool-inventory
     timeout-minutes: 8
     env:
       BASE_RPC_URL: https://mainnet.base.org
       RPC_MAX_IN_FLIGHT: 1
-      RPC_MIN_INTERVAL_MS: 500
+      RPC_MIN_INTERVAL_MS: 2000
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable build --release
       - name: Discover recent USDC V3 pools with bounded read-only event scan
         run: |
-          timeout 180 target/release/arbitrage-lab --inventory 2000 > inventory.json
+          timeout 240 target/release/arbitrage-lab --inventory 2000 > inventory.json
           jq -e '.chain_id == 8453 and .inventory_only == true and .execution_verified == false and .actual_trades == 0 and .factory_mapping_verified == true and (.to_block - .from_block == 1999) and (.created_usdc_pools == (.pools|length)) and all(.pools[]; .approved_for_quotes == false)' inventory.json
           jq 'del(.pools)' inventory.json
       - uses: actions/upload-artifact@v4
         with:
           name: usdc-v3-pool-inventory
           path: inventory.json
+          retention-days: 7
+
+  configured-pool-inventory:
+    runs-on: ubuntu-latest
+    needs: v3-live-smoke
+    timeout-minutes: 8
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 1500
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Inventory four configured assets without automatic trading admission
+        run: |
+          timeout 240 target/release/arbitrage-lab --inventory-configured 0x4200000000000000000000000000000000000006,0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf,0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca,0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42 > configured.json
+          jq -e '.chain_id == 8453 and .requested_tokens == 4 and .factory_slots_checked == 28 and .distinct_pools == (.pools|length) and .nonzero_liquidity_pools >= 18 and .factory_mapping_verified == true and .execution_verified == false and all(.pools[]; .approved_for_quotes == false)' configured.json
+          jq 'del(.pools)' configured.json
+          jq '[.pools[]|{venue,quote_token,nonzero_liquidity_screen}] | group_by(.venue) | map({venue:.[0].venue,count:length,nonzero_liquidity:([.[]|select(.nonzero_liquidity_screen)]|length)})' configured.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: configured-pool-inventory
+          path: configured.json
           retention-days: 7
