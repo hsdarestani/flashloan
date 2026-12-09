@@ -57,8 +57,8 @@ struct Breakdown {
 impl Breakdown{
     fn add_group(&mut self,headroom:i128){
         self.block_routes+=1;
-        self.positive_before_costs+=usize::from(headroom>0);
-        self.positive_after_50c+=usize::from(headroom>500_000);
+        self.positive_before_costs+=(headroom>0) as usize;
+        self.positive_after_50c+=(headroom>500_000) as usize;
         self.best_headroom=Some(self.best_headroom.map_or(headroom,|v|v.max(headroom)));
     }
     fn report(&self)->Value{
@@ -190,6 +190,16 @@ mod tests{
         r["uni_v3_pool"]=json!(format!("0x{}","4".repeat(40)));
         r.as_object_mut().unwrap().remove("uni_pool");
         assert_eq!(run(&[r]).unwrap()["eligible_rows"],1);
+    }
+    #[test]fn stable_pool_schema(){
+        let mut r=row(1_000_000,1_100_500,&hash("a"));
+        r["kind"]=json!("stable_quote_only_not_execution");
+        r["route"]=json!("stable-volatile");
+        r["stable_pool"]=json!(format!("0x{}","5".repeat(40)));
+        r.as_object_mut().unwrap().remove("uni_pool");
+        let report=run(&[r]).unwrap();
+        assert_eq!(report["eligible_rows"],1);
+        assert_eq!(report["route_breakdown"][0]["route"],"stable-volatile");
     }
     #[test]fn excludes_assumed_lender_fee(){
         let mut r=row(1_000_000,1_100_500,&hash("a"));r["loan_fee_source"]=json!("assumed");
