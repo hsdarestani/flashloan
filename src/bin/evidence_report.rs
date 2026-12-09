@@ -26,6 +26,7 @@ fn parse(v:&Value)->Result<Quote>{
         ("v3_aero_quote_only_not_execution","univ3-aero"|"aero-univ3")=>("aero_pool","uni_v3_pool"),
         ("stable_quote_only_not_execution","uni-stable"|"stable-uni")=>("uni_pool","stable_pool"),
         ("stable_quote_only_not_execution","volatile-stable"|"stable-volatile")=>("aero_pool","stable_pool"),
+        ("slipstream_quote_only_not_execution","uni-slipstream"|"slipstream-uni")=>("uni_pool","slipstream_pool"),
         _=>bail!("unsupported quote kind or route")
     };
     let hash=field(v,"block_hash")?;
@@ -190,6 +191,16 @@ mod tests{
         r["uni_v3_pool"]=json!(format!("0x{}","4".repeat(40)));
         r.as_object_mut().unwrap().remove("uni_pool");
         assert_eq!(run(&[r]).unwrap()["eligible_rows"],1);
+    }
+    #[test]fn slipstream_pool_schema(){
+        let mut r=row(1_000_000,1_100_500,&hash("a"));
+        r["kind"]=json!("slipstream_quote_only_not_execution");
+        r["route"]=json!("slipstream-uni");
+        r["slipstream_pool"]=json!(format!("0x{}","6".repeat(40)));
+        r.as_object_mut().unwrap().remove("aero_pool");
+        let report=run(&[r]).unwrap();
+        assert_eq!(report["eligible_rows"],1);
+        assert_eq!(report["route_breakdown"][0]["route"],"slipstream-uni");
     }
     #[test]fn stable_pool_schema(){
         let mut r=row(1_000_000,1_100_500,&hash("a"));
