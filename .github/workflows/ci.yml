@@ -225,3 +225,35 @@ jobs:
           name: slipstream-pool-inventory
           path: slipstream.json
           retention-days: 7
+
+  slipstream-live-smoke:
+    runs-on: ubuntu-latest
+    needs: slipstream-inventory
+    timeout-minutes: 10
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 1000
+      RPC_READ_MODE: multicall
+      BASE_ENABLE_SLIPSTREAM: 1
+      BASE_HEAD_LAG_BLOCKS: 8
+      BASE_QUOTE_TOKENS: '0x4200000000000000000000000000000000000006'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Validate matched factory and quoter prices for WETH
+        run: |
+          set -euo pipefail
+          timeout 300 target/release/arbitrage-lab auto 500000 > slipstream-quotes.jsonl
+          jq -es '([.[]|select(.kind=="quote_only_not_execution")]|length)==10 and ([.[]|select(.kind=="slipstream_quote_only_not_execution")]|length)>=10 and (map(.block_hash)|unique|length)==1 and all(.[]; .execution_verified==false) and all(.[]|select(.kind=="slipstream_quote_only_not_execution"); (.slipstream_pool != .uni_pool) and (.route|IN("slipstream-uni","uni-slipstream")) and (.slipstream_quoter_gas_units|test("^[0-9]+$")))' slipstream-quotes.jsonl
+          target/release/evidence_report < slipstream-quotes.jsonl > slipstream-evidence.json
+          jq -e '.unique_rows>=20 and .actual_trades==0 and .execution_verified==false' slipstream-evidence.json
+          cat slipstream-evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slipstream-quote-observations
+          path: |
+            slipstream-quotes.jsonl
+            slipstream-evidence.json
+          retention-days: 7
