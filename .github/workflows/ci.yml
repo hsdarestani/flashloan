@@ -1,0 +1,311 @@
+name: Rust checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: flashloan-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --all-targets
+      - run: cargo +stable check --release
+
+  live-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: test
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        concurrency: [1, 4]
+    env:
+      RPC_MAX_IN_FLIGHT: ${{ matrix.concurrency }}
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MIN_INTERVAL_MS: 300
+      RPC_READ_MODE: multicall
+      BASE_HEAD_LAG_BLOCKS: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build
+      - name: Read one Base snapshot
+        run: |
+          timeout 180 target/debug/arbitrage-lab auto 500000 > smoke.jsonl
+          jq -es 'length == 10 and (map(.block_hash) | unique | length) == 1 and (map([.route,.amount_micro_usdc]) | unique | length) == 10 and all(.[]; .chain_id == 8453 and .loan_fee_source == "aave_onchain" and (.aave_flash_enabled | type) == "boolean" and (.aave_reserve_token_balance_micro_usdc | type) == "string" and (.quote_token == "0x4200000000000000000000000000000000000006") and (.block_timestamp | type) == "string" and .read_mode == "multicall" and .execution_verified == false and .kind == "quote_only_not_execution")' smoke.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: base-smoke-observations-${{ matrix.concurrency }}
+          path: smoke.jsonl
+          retention-days: 7
+
+  multicall-parity:
+    runs-on: ubuntu-latest
+    needs: live-smoke
+    timeout-minutes: 10
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 500
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Compare exact outputs at the same Base block
+        run: |
+          set -euo pipefail
+          head="$(curl --fail --silent --show-error --max-time 20 --retry 2 -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' "$BASE_RPC_URL" | jq -er '.result | select(test("^0x[0-9a-fA-F]+$"))')"
+          export BASE_OBSERVATION_BLOCK="$(printf '0x%x' "$((head - 8))")"
+          RPC_READ_MODE=direct timeout 180 target/release/arbitrage-lab auto 500000 > direct.jsonl
+          RPC_READ_MODE=multicall timeout 180 target/release/arbitrage-lab auto 500000 > multicall.jsonl
+          jq -csS 'map(del(.sample_latency_ms,.read_mode)) | sort_by(.quote_token,.route,.amount_micro_usdc)' direct.jsonl > direct.compare
+          jq -csS 'map(del(.sample_latency_ms,.read_mode)) | sort_by(.quote_token,.route,.amount_micro_usdc)' multicall.jsonl > multicall.compare
+          cmp direct.compare multicall.compare
+          jq -es 'length == 10' multicall.jsonl
+          for file in direct.jsonl multicall.jsonl; do jq -cs '{mode:.[0].read_mode, latency_ms:.[0].sample_latency_ms, rows:length, block:.[0].block}' "$file"; done
+      - name: Discover additional verified Base token pairs
+        env:
+          BASE_QUOTE_TOKENS: 0x4200000000000000000000000000000000000006,0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf,0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca
+        run: |
+          RPC_READ_MODE=multicall timeout 180 target/release/arbitrage-lab auto 500000 > expanded.jsonl
+          jq -es 'length >= 10 and (map(.block_hash) | unique | length) == 1 and all(.[]; .execution_verified == false and .read_mode == "multicall")' expanded.jsonl
+          jq -cs '{quote_rows:length, tokens:(map(.quote_token)|unique), discovered_pools:(map([.uni_pool,.aero_pool])|flatten|unique|length), latency_ms:.[0].sample_latency_ms}' expanded.jsonl
+      - name: Analyze cost sensitivity of observed expanded quotes
+        run: |
+          target/release/evidence_report < expanded.jsonl > evidence.json
+          jq -e '.execution_verified==false and .actual_trades==0 and (.cost_scenarios|length)==6 and .unique_rows>=10' evidence.json
+          cat evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: multicall-parity-and-coverage
+          path: |
+            direct.jsonl
+            multicall.jsonl
+            expanded.jsonl
+            evidence.json
+          retention-days: 7
+  dashboard-https:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify published research snapshot over HTTPS
+        run: |
+          curl --fail --silent --show-error --max-time 20 --retry 2 https://flashloan.smarbiz.sbs/ -o dashboard.html
+          grep -q 'Market observatory' dashboard.html
+          curl --fail --silent --show-error --max-time 20 --retry 2 https://flashloan.smarbiz.sbs/api/snapshot | jq -e '.mode == "verified_snapshot" and .automatic_sync == false and .actual_trades == 0'
+
+  v3-live-smoke:
+    runs-on: ubuntu-latest
+    needs: multicall-parity
+    timeout-minutes: 10
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 500
+      RPC_READ_MODE: multicall
+      BASE_ENABLE_V3: 1
+      BASE_HEAD_LAG_BLOCKS: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Validate all 40 WETH V3 estimates without transactions
+        run: |
+          set -euo pipefail
+          timeout 240 target/release/arbitrage-lab auto 500000 > v3.jsonl
+          jq -es '([.[]|select(.kind=="quote_only_not_execution")]|length)==10 and ([.[]|select(.kind=="v3_quote_only_not_execution")]|length)==40 and (map(.block_hash)|unique|length)==1 and all(.[]; .chain_id==8453 and .execution_verified==false) and (all(.[]|select(.kind=="v3_quote_only_not_execution"); (.uni_pool != .uni_v3_pool) and (.v3_fee_hundredths_bps|IN(100,500,3000,10000)) and (.route|IN("univ3-univ2","univ2-univ3")) and (.v3_quoter_gas_units|type)=="string"))' v3.jsonl
+          jq -cs '{v3_rows:([.[]|select(.kind=="v3_quote_only_not_execution")]|length),v3_pools:([.[]|select(.kind=="v3_quote_only_not_execution")|.uni_v3_pool]|unique|length),fee_tiers:([.[]|select(.kind=="v3_quote_only_not_execution")|.v3_fee_hundredths_bps]|unique),latency_ms:.[0].sample_latency_ms}' v3.jsonl
+      - name: Validate opt-in V3 and Aerodrome cross-venue routes
+        env:
+          BASE_ENABLE_V3_AERO: 1
+        run: |
+          set -euo pipefail
+          timeout 240 target/release/arbitrage-lab auto 500000 > cross.jsonl
+          jq -es '([.[]|select(.kind=="quote_only_not_execution")]|length)==10 and ([.[]|select(.kind=="v3_quote_only_not_execution")]|length)==40 and ([.[]|select(.kind=="v3_aero_quote_only_not_execution")]|length)==40 and (map(.block_hash)|unique|length)==1 and all(.[]; .execution_verified==false) and all(.[]|select(.kind=="v3_aero_quote_only_not_execution"); (.aero_pool!=.uni_v3_pool) and (.route|IN("univ3-aero","aero-univ3")))' cross.jsonl
+          target/release/evidence_report < cross.jsonl > cross-evidence.json
+          jq -e '.unique_rows==90 and .actual_trades==0 and .execution_verified==false' cross-evidence.json
+          cat cross-evidence.json
+      - name: Validate stable-pool research with EURC on Base
+        env:
+          BASE_ENABLE_V3: '0'
+          BASE_ENABLE_STABLE: '1'
+          BASE_QUOTE_TOKENS: '0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42'
+        run: |
+          set -euo pipefail
+          timeout 240 target/release/arbitrage-lab auto 500000 > stable.jsonl
+          jq -es '([.[]|select(.kind=="quote_only_not_execution")]|length)==10 and ([.[]|select(.kind=="stable_quote_only_not_execution")]|length)==20 and (map(.block_hash)|unique|length)==1 and all(.[]; .execution_verified==false) and all(.[]|select(.kind=="stable_quote_only_not_execution"); (.stable_pool != (.uni_pool // .aero_pool)) and (.route|IN("uni-stable","stable-uni","volatile-stable","stable-volatile")))' stable.jsonl
+          target/release/evidence_report < stable.jsonl > stable-evidence.json
+          jq -e '.unique_rows==30 and .actual_trades==0 and .execution_verified==false' stable-evidence.json
+          cat stable-evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v3-read-only-observations
+          path: |
+            v3.jsonl
+            cross.jsonl
+            cross-evidence.json
+            stable.jsonl
+            stable-evidence.json
+          retention-days: 7
+
+  pool-inventory:
+    runs-on: ubuntu-latest
+    needs: [configured-pool-inventory, v3-live-smoke]
+    if: ${{ always() && needs.configured-pool-inventory.result == 'success' }}
+    timeout-minutes: 8
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 2000
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Discover recent USDC V3 pools with bounded read-only event scan
+        run: |
+          timeout 240 target/release/arbitrage-lab --inventory 2000 > inventory.json
+          jq -e '.chain_id == 8453 and .inventory_only == true and .execution_verified == false and .actual_trades == 0 and .factory_mapping_verified == true and (.to_block - .from_block == 1999) and (.created_usdc_pools == (.pools|length)) and all(.pools[]; .approved_for_quotes == false)' inventory.json
+          jq 'del(.pools)' inventory.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usdc-v3-pool-inventory
+          path: inventory.json
+          retention-days: 7
+
+  configured-pool-inventory:
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 8
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 1500
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Inventory seven configured assets without automatic trading admission
+        run: |
+          timeout 240 target/release/arbitrage-lab --inventory-configured 0x4200000000000000000000000000000000000006,0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf,0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca,0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42,0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22,0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452,0x04c0599ae5a44757c0af6f9ec3b93da8976c150a > configured.json
+          jq -e '.chain_id == 8453 and .requested_tokens == 7 and .factory_slots_checked == 49 and .distinct_pools == (.pools|length) and .nonzero_liquidity_pools >= 18 and .factory_mapping_verified == true and .execution_verified == false and all(.pools[]; .approved_for_quotes == false and (.usdc_balance_micro | test("^[0-9]+$")) and (.balance_screen_1000_usdc | type) == "boolean") and (.pools_passing_1000_usdc_balance_screen == ([.pools[]|select(.balance_screen_1000_usdc)]|length))' configured.json
+          jq 'del(.pools)' configured.json
+          jq '[.pools[]|{venue,quote_token,nonzero_liquidity_screen}] | group_by(.venue) | map({venue:.[0].venue,count:length,nonzero_liquidity:([.[]|select(.nonzero_liquidity_screen)]|length)})' configured.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: configured-pool-inventory
+          path: configured.json
+          retention-days: 7
+
+  slipstream-inventory:
+    runs-on: ubuntu-latest
+    needs: configured-pool-inventory
+    timeout-minutes: 8
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 1500
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Inventory three official Slipstream factory generations
+        run: |
+          timeout 240 target/release/arbitrage-lab --inventory-slipstream 0x4200000000000000000000000000000000000006,0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf,0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca,0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42,0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22,0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452,0x04c0599ae5a44757c0af6f9ec3b93da8976c150a > slipstream.json
+          jq -e '.chain_id == 8453 and .requested_tokens == 7 and (.factories|length)==3 and .factory_mapping_verified == true and .distinct_pools > 0 and (.distinct_pools == (.pools|length)) and (([.pools[].pool]|unique|length)==.distinct_pools) and .execution_verified == false and all(.pools[]; .approved_for_quotes == false)' slipstream.json
+          jq 'del(.pools)' slipstream.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slipstream-pool-inventory
+          path: slipstream.json
+          retention-days: 7
+
+  slipstream-live-smoke:
+    runs-on: ubuntu-latest
+    needs: slipstream-inventory
+    timeout-minutes: 10
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 1000
+      RPC_READ_MODE: multicall
+      BASE_ENABLE_SLIPSTREAM: 1
+      BASE_ENABLE_SLIPSTREAM_AERO: 1
+      BASE_HEAD_LAG_BLOCKS: 8
+      BASE_QUOTE_TOKENS: '0x4200000000000000000000000000000000000006'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Validate matched factory and quoter prices for WETH
+        run: |
+          set -euo pipefail
+          timeout 300 target/release/arbitrage-lab auto 500000 > slipstream-quotes.jsonl
+          jq -es '([.[]|select(.kind=="quote_only_not_execution")]|length)==10 and ([.[]|select(.kind=="slipstream_quote_only_not_execution")]|length)>=10 and ([.[]|select(.kind=="slipstream_aero_quote_only_not_execution")]|length)>=10 and (map(.block_hash)|unique|length)==1 and all(.[]; .execution_verified==false) and all(.[]|select(.kind=="slipstream_quote_only_not_execution"); (.slipstream_pool != .uni_pool) and (.route|IN("slipstream-uni","uni-slipstream")) and (.slipstream_quoter_gas_units|test("^[0-9]+$"))) and all(.[]|select(.kind=="slipstream_aero_quote_only_not_execution"); (.slipstream_pool != .aero_pool) and (.route|IN("slipstream-aero","aero-slipstream")) and (.slipstream_quoter_gas_units|test("^[0-9]+$")))' slipstream-quotes.jsonl
+          target/release/evidence_report < slipstream-quotes.jsonl > slipstream-evidence.json
+          jq -e '.unique_rows>=30 and .actual_trades==0 and .execution_verified==false' slipstream-evidence.json
+          cat slipstream-evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slipstream-quote-observations
+          path: |
+            slipstream-quotes.jsonl
+            slipstream-evidence.json
+          retention-days: 7
+
+  inventory-coverage-report:
+    runs-on: ubuntu-latest
+    needs: [configured-pool-inventory, slipstream-inventory]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/download-artifact@v4
+        with:
+          name: configured-pool-inventory
+          path: inventories/configured
+      - uses: actions/download-artifact@v4
+        with:
+          name: slipstream-pool-inventory
+          path: inventories/slipstream
+      - name: Validate structural coverage without network calls
+        run: |
+          set -euo pipefail
+          cargo +stable run --release --bin inventory_report -- inventories/configured/configured.json inventories/slipstream/slipstream.json > coverage.json
+          jq -e '.chain_id == 8453 and .inventory_sources == 2 and .distinct_pool_addresses >= .screened_pool_addresses and .directional_comparison_count == (2 * .unordered_distinct_pool_pairs) and .unordered_distinct_pool_pairs == (.cross_venue_pairs + .same_venue_pairs) and .actual_trades == 0 and .execution_verified == false' coverage.json
+          cat coverage.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inventory-coverage-report
+          path: coverage.json
+          retention-days: 7
+
+  triangle-inventory:
+    runs-on: ubuntu-latest
+    needs: inventory-coverage-report
+    timeout-minutes: 8
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 1500
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Discover same-block token connectivity without quotes
+        run: |
+          set -euo pipefail
+          timeout 240 target/release/arbitrage-lab --inventory-triangles 0x4200000000000000000000000000000000000006,0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf,0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca,0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42 > triangles.json
+          jq -e '.chain_id == 8453 and .requested_non_usdc_tokens==4 and .token_pairs_checked==10 and .factory_slots_checked==70 and .factory_mapping_verified==true and .distinct_pools==(.pools|length) and (([.pools[].pool]|unique|length)==.distinct_pools) and .non_usdc_pools>0 and (.structural_triangles|length)>0 and .actual_trades==0 and .execution_verified==false and all(.pools[]; .approved_for_quotes==false)' triangles.json
+          jq 'del(.pools)' triangles.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: triangle-inventory
+          path: triangles.json
+          retention-days: 7

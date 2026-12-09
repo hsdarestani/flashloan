@@ -1,0 +1,34 @@
+[Unit]
+Description=Arbitrage Lab read-only Base research collector
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=arbitrage-lab
+WorkingDirectory=/var/lib/arbitrage-lab
+EnvironmentFile=/etc/arbitrage-lab/collector.env
+ExecStart=/opt/arbitrage-lab/bin/arbitrage-lab auto ${ASSUMED_OTHER_COST_MICRO_USDC} ${POLL_SECONDS}
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,62 @@
+name: Bounded quote-only viability sample
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/research-viability.yml'
+permissions:
+  contents: read
+concurrency:
+  group: flashloan-viability-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 1500
+      RPC_READ_MODE: multicall
+      BASE_HEAD_LAG_BLOCKS: 8
+      BASE_ENABLE_V3: 1
+      BASE_ENABLE_V3_AERO: 1
+      BASE_ENABLE_STABLE: 1
+      BASE_ENABLE_SLIPSTREAM: 1
+      BASE_ENABLE_SLIPSTREAM_AERO: 1
+      BASE_QUOTE_TOKENS: '0x4200000000000000000000000000000000000006,0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf,0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca,0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Collect three bounded read-only samples
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          : > evidence/quotes.jsonl
+          : > evidence/status.jsonl
+          for i in 1 2 3; do
+            if timeout 240 target/release/arbitrage-lab auto 500000 > "evidence/sample-$i.jsonl" 2> "evidence/sample-$i.log"; then
+              if jq -es 'length>0 and (map(.block_hash)|unique|length)==1 and all(.[]; .chain_id==8453 and .execution_verified==false)' "evidence/sample-$i.jsonl"; then
+                cat "evidence/sample-$i.jsonl" >> evidence/quotes.jsonl
+                jq -nc --argjson sample "$i" '{sample:$sample,status:"valid_quote_sample"}' >> evidence/status.jsonl
+              else
+                jq -nc --argjson sample "$i" '{sample:$sample,status:"invalid_sample"}' >> evidence/status.jsonl
+              fi
+            else
+              jq -nc --argjson sample "$i" '{sample:$sample,status:"rpc_or_collector_failure"}' >> evidence/status.jsonl
+            fi
+            if [ "$i" -lt 3 ]; then sleep 30; fi
+          done
+          jq -s '.' evidence/status.jsonl
+          target/release/evidence_report < evidence/quotes.jsonl > evidence/report.json
+          cat evidence/report.json
+          jq -es 'group_by(.kind)|map({kind:.[0].kind,rows:length,blocks:(map(.block_hash)|unique|length),assets:(map(.quote_token)|unique|length)})' evidence/quotes.jsonl > evidence/coverage.json
+          cat evidence/coverage.json
+          jq -e '.eligible_rows>0 and .actual_trades==0 and .execution_verified==false' evidence/report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quote-only-viability-sample
+          path: evidence/
+          retention-days: 7

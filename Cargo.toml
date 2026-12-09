@@ -1,0 +1,19 @@
+[package]
+name = "arbitrage-lab"
+version = "0.4.0"
+edition = "2021"
+default-run = "arbitrage-lab"
+
+[dependencies]
+anyhow = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+sha3 = "0.10"
+hex = "0.4"
+
+primitive-types = "0.13"
+
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+futures-util = "0.3"
+
+ethabi = "18"
