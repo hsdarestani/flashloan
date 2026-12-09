@@ -236,6 +236,7 @@ jobs:
       RPC_MIN_INTERVAL_MS: 1000
       RPC_READ_MODE: multicall
       BASE_ENABLE_SLIPSTREAM: 1
+      BASE_ENABLE_SLIPSTREAM_AERO: 1
       BASE_HEAD_LAG_BLOCKS: 8
       BASE_QUOTE_TOKENS: '0x4200000000000000000000000000000000000006'
     steps:
@@ -246,9 +247,9 @@ jobs:
         run: |
           set -euo pipefail
           timeout 300 target/release/arbitrage-lab auto 500000 > slipstream-quotes.jsonl
-          jq -es '([.[]|select(.kind=="quote_only_not_execution")]|length)==10 and ([.[]|select(.kind=="slipstream_quote_only_not_execution")]|length)>=10 and (map(.block_hash)|unique|length)==1 and all(.[]; .execution_verified==false) and all(.[]|select(.kind=="slipstream_quote_only_not_execution"); (.slipstream_pool != .uni_pool) and (.route|IN("slipstream-uni","uni-slipstream")) and (.slipstream_quoter_gas_units|test("^[0-9]+$")))' slipstream-quotes.jsonl
+          jq -es '([.[]|select(.kind=="quote_only_not_execution")]|length)==10 and ([.[]|select(.kind=="slipstream_quote_only_not_execution")]|length)>=10 and ([.[]|select(.kind=="slipstream_aero_quote_only_not_execution")]|length)>=10 and (map(.block_hash)|unique|length)==1 and all(.[]; .execution_verified==false) and all(.[]|select(.kind=="slipstream_quote_only_not_execution"); (.slipstream_pool != .uni_pool) and (.route|IN("slipstream-uni","uni-slipstream")) and (.slipstream_quoter_gas_units|test("^[0-9]+$"))) and all(.[]|select(.kind=="slipstream_aero_quote_only_not_execution"); (.slipstream_pool != .aero_pool) and (.route|IN("slipstream-aero","aero-slipstream")) and (.slipstream_quoter_gas_units|test("^[0-9]+$")))' slipstream-quotes.jsonl
           target/release/evidence_report < slipstream-quotes.jsonl > slipstream-evidence.json
-          jq -e '.unique_rows>=20 and .actual_trades==0 and .execution_verified==false' slipstream-evidence.json
+          jq -e '.unique_rows>=30 and .actual_trades==0 and .execution_verified==false' slipstream-evidence.json
           cat slipstream-evidence.json
       - uses: actions/upload-artifact@v4
         with:
