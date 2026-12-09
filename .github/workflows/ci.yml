@@ -258,3 +258,30 @@ jobs:
             slipstream-quotes.jsonl
             slipstream-evidence.json
           retention-days: 7
+
+  inventory-coverage-report:
+    runs-on: ubuntu-latest
+    needs: [configured-pool-inventory, slipstream-inventory]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/download-artifact@v4
+        with:
+          name: configured-pool-inventory
+          path: inventories/configured
+      - uses: actions/download-artifact@v4
+        with:
+          name: slipstream-pool-inventory
+          path: inventories/slipstream
+      - name: Validate structural coverage without network calls
+        run: |
+          set -euo pipefail
+          cargo +stable run --release --bin inventory_report -- inventories/configured/configured.json inventories/slipstream/slipstream.json > coverage.json
+          jq -e '.chain_id == 8453 and .inventory_sources == 2 and .distinct_pool_addresses >= .screened_pool_addresses and .directional_comparison_count == (2 * .unordered_distinct_pool_pairs) and .unordered_distinct_pool_pairs == (.cross_venue_pairs + .same_venue_pairs) and .actual_trades == 0 and .execution_verified == false' coverage.json
+          cat coverage.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inventory-coverage-report
+          path: coverage.json
+          retention-days: 7
