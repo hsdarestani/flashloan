@@ -486,6 +486,77 @@ async fn inventory(rpc:&Rpc,lookback:u64)->Result<Value>{
         "inventory_only":true,"execution_verified":false,"actual_trades":0,"pools":rows,
         "note":"Only pool creations within the scanned interval, not all existing pools. No liquidity, token safety, profitability or finality is established."}))
 }
+// Inspect existing pools regardless of when they were created.
+async fn configured_inventory(rpc:&Rpc,tokens:&[String])->Result<Value>{
+    use std::collections::BTreeSet;
+    ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
+    let head=rpc.request("eth_getBlockByNumber",json!(["latest",false])).await?;
+    let height=quantity(head["number"].as_str().context("missing head")?)?;
+    let block=format!("0x{:x}",height.checked_sub(100).context("head too low")?);
+    let anchor=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
+    let hash=anchor["hash"].as_str().context("missing block hash")?;
+    let mut discovery=Vec::new();let mut specs=Vec::new();
+    for token in tokens{
+        let args=[addr_word(USDC),addr_word(token)];
+        discovery.push(read_call(UNI,"getPair(address,address)",&args));
+        specs.push((token.clone(),"uniswap_v2",None));
+        for stable in [false,true]{
+            discovery.push(read_call(AERO,"getPool(address,address,bool)",&[args[0].clone(),args[1].clone(),num_word(stable as u128)]));
+            specs.push((token.clone(),if stable{"aerodrome_stable"}else{"aerodrome_volatile"},None));
+        }
+        for tier in V3_TIERS{
+            discovery.push(read_call(UNI_V3_FACTORY,"getPool(address,address,uint24)",&[args[0].clone(),args[1].clone(),num_word(tier)]));
+            specs.push((token.clone(),"uniswap_v3",Some(tier)));
+        }
+    }
+    let results=rpc.many(&block,&discovery).await?;
+    let mut seen=BTreeSet::new();let mut found=Vec::new();let mut metadata=Vec::new();
+    for ((token,venue,tier),raw) in specs.into_iter().zip(results.iter()){
+        let pool=address(raw)?;
+        if pool==ZERO{continue;}
+        ensure!(seen.insert(pool.clone()),"duplicate factory pool");
+        metadata.extend([read_call(&pool,"token0()",&[]),read_call(&pool,"token1()",&[])]);
+        if venue=="uniswap_v3"{
+            metadata.extend([read_call(&pool,"fee()",&[]),read_call(&pool,"liquidity()",&[])]);
+        }else{
+            metadata.push(read_call(&pool,"getReserves()",&[]));
+            if venue.starts_with("aerodrome"){metadata.push(read_call(&pool,"stable()",&[]));}
+        }
+        found.push((token,venue,tier,pool));
+    }
+    let raw=rpc.many(&block,&metadata).await?;
+    let mut cursor=0;let mut rows=Vec::new();
+    for (token,venue,tier,pool) in found{
+        let a=address(&raw[cursor])?;let b=address(&raw[cursor+1])?;
+        ensure!((a==USDC && b==token)||(b==USDC && a==token),"pool token mismatch");
+        let (active,metric)=if let Some(fee)=tier{
+            ensure!(number(&raw[cursor+2],0)?==fee,"pool fee mismatch");
+            let liquidity=number(&raw[cursor+3],0)?;
+            cursor+=4;
+            (liquidity>0,json!({"active_liquidity_raw":liquidity.to_string()}))
+        }else{
+            let r0=number(&raw[cursor+2],0)?;let r1=number(&raw[cursor+2],1)?;
+            if venue.starts_with("aerodrome"){
+                let stable=number(&raw[cursor+3],0)?;
+                ensure!(stable==if venue=="aerodrome_stable"{1}else{0},"pool stability mismatch");
+                cursor+=4;
+            }else{cursor+=3;}
+            let (usdc,other)=if a==USDC{(r0,r1)}else{(r1,r0)};
+            (usdc>0&&other>0,json!({"usdc_reserve_raw":usdc.to_string(),"other_reserve_raw":other.to_string()}))
+        };
+        rows.push(json!({"pool":pool,"venue":venue,"quote_token":token,"fee_hundredths_bps":tier.map(|n|n.to_string()),
+            "nonzero_liquidity_screen":active,"liquidity":metric,"inventory_only":true,"approved_for_quotes":false}));
+    }
+    ensure!(cursor==raw.len(),"pool metadata count mismatch");
+    let check=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
+    ensure!(check["hash"]==json!(hash),"inventory anchor changed");
+    let active=rows.iter().filter(|r|r["nonzero_liquidity_screen"]==json!(true)).count();
+    Ok(json!({"chain_id":8453,"block":block,"block_hash":hash,"requested_tokens":tokens.len(),"factory_slots_checked":tokens.len()*7,
+        "distinct_pools":rows.len(),"nonzero_liquidity_pools":active,"factory_mapping_verified":true,
+        "inventory_only":true,"execution_verified":false,"actual_trades":0,"pools":rows,
+        "note":"Nonzero liquidity is not proof of sufficient executable liquidity or token safety. Inventory only; no automatic quote admission."}))
+}
+
 fn build_rpc()->Result<Rpc>{
     let limit=concurrency_limit(&env::var("RPC_MAX_IN_FLIGHT").unwrap_or_else(|_|"4".to_owned()))?;
     let spacing_ms:u64=env::var("RPC_MIN_INTERVAL_MS").unwrap_or_else(|_|"300".into()).parse()?;
@@ -498,6 +569,13 @@ fn build_rpc()->Result<Rpc>{
 #[tokio::main]
 async fn main()->Result<()>{
     let args:Vec<String>=env::args().skip(1).collect();
+    if args.first().map(String::as_str)==Some("--inventory-configured"){
+        ensure!(args.len()==2,"usage: arbitrage-lab --inventory-configured <comma-separated-token-addresses>");
+        let tokens=quote_tokens(&args[1])?;
+        let rpc=build_rpc()?;
+        println!("{}",serde_json::to_string_pretty(&configured_inventory(&rpc,&tokens).await?)?);
+        return Ok(());
+    }
     if args.first().map(String::as_str)==Some("--inventory"){
         ensure!(args.len()==2,"usage: arbitrage-lab --inventory <lookback-blocks>");
         let rpc=build_rpc()?;
