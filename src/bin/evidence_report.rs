@@ -24,6 +24,8 @@ fn parse(v:&Value)->Result<Quote>{
         ("quote_only_not_execution","uni-aero"|"aero-uni")=>("uni_pool","aero_pool"),
         ("v3_quote_only_not_execution","univ3-univ2"|"univ2-univ3")=>("uni_pool","uni_v3_pool"),
         ("v3_aero_quote_only_not_execution","univ3-aero"|"aero-univ3")=>("aero_pool","uni_v3_pool"),
+        ("stable_quote_only_not_execution","uni-stable"|"stable-uni")=>("uni_pool","stable_pool"),
+        ("stable_quote_only_not_execution","volatile-stable"|"stable-volatile")=>("aero_pool","stable_pool"),
         _=>bail!("unsupported quote kind or route")
     };
     let hash=field(v,"block_hash")?;
