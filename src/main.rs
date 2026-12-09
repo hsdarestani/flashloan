@@ -579,13 +579,25 @@ async fn configured_inventory(rpc:&Rpc,tokens:&[String])->Result<Value>{
             "nonzero_liquidity_screen":active,"liquidity":metric,"inventory_only":true,"approved_for_quotes":false}));
     }
     ensure!(cursor==raw.len(),"pool metadata count mismatch");
+    let balances:Vec<_>=rows.iter().map(|r|->Result<ReadCall>{
+        let pool=r["pool"].as_str().context("missing pool")?;
+        Ok(read_call(USDC,"balanceOf(address)",&[addr_word(pool)]))
+    }).collect::<Result<Vec<_>>>()?;
+    let raw_balances=rpc.many(&block,&balances).await?;
+    ensure!(raw_balances.len()==rows.len(),"USDC balance count mismatch");
+    for (row,raw) in rows.iter_mut().zip(raw_balances.iter()){
+        let balance=number(raw,0)?;
+        row["usdc_balance_micro"]=json!(balance.to_string());
+        row["balance_screen_1000_usdc"]=json!(balance>=1_000_000_000 && row["nonzero_liquidity_screen"]==json!(true));
+    }
+    let balance_screen=rows.iter().filter(|r|r["balance_screen_1000_usdc"]==json!(true)).count();
     let check=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
     ensure!(check["hash"]==json!(hash),"inventory anchor changed");
     let active=rows.iter().filter(|r|r["nonzero_liquidity_screen"]==json!(true)).count();
     Ok(json!({"chain_id":8453,"block":block,"block_hash":hash,"requested_tokens":tokens.len(),"factory_slots_checked":tokens.len()*7,
-        "distinct_pools":rows.len(),"nonzero_liquidity_pools":active,"factory_mapping_verified":true,
+        "distinct_pools":rows.len(),"nonzero_liquidity_pools":active,"pools_passing_1000_usdc_balance_screen":balance_screen,"factory_mapping_verified":true,
         "inventory_only":true,"execution_verified":false,"actual_trades":0,"pools":rows,
-        "note":"Nonzero liquidity is not proof of sufficient executable liquidity or token safety. Inventory only; no automatic quote admission."}))
+        "note":"USDC balance is a coarse screen, not executable liquidity or TVL; V3 balances may be outside the active price range. Inventory only; no automatic quote admission."}))
 }
 
 fn build_rpc()->Result<Rpc>{
