@@ -869,6 +869,98 @@ async fn slipstream_inventory_at(rpc:&Rpc,tokens:&[String],block:&str,hash:&str)
         "note":"Tick spacing is not a fixed fee. Balances are not executable depth. Inventory only."}))
 }
 
+// Structural triangle inventory only: no quote, execution, or admission.
+fn triangle_pairs(tokens:&[String])->Result<Vec<(String,String)>>{
+    ensure!((2..=4).contains(&tokens.len()),"triangle inventory requires 2..4 non-USDC tokens");
+    let mut assets=tokens.to_vec();assets.push(USDC.to_owned());assets.sort();assets.dedup();
+    ensure!(assets.len()==tokens.len()+1,"duplicate asset");
+    let mut pairs=Vec::new();
+    for i in 0..assets.len(){for j in i+1..assets.len(){pairs.push((assets[i].clone(),assets[j].clone()));}}
+    Ok(pairs)
+}
+async fn triangle_inventory(rpc:&Rpc,tokens:&[String])->Result<Value>{
+    use std::collections::{BTreeMap,BTreeSet};
+    let pairs=triangle_pairs(tokens)?;
+    ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
+    let head=rpc.request("eth_getBlockByNumber",json!(["latest",false])).await?;
+    let height=quantity(head["number"].as_str().context("missing head")?)?;
+    let block=format!("0x{:x}",height.checked_sub(100).context("head too low")?);
+    let anchor=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
+    ensure!(quantity(anchor["number"].as_str().context("missing height")?)?==height-100,"wrong block height");
+    let hash=anchor["hash"].as_str().context("missing hash")?;
+    let mut calls=Vec::new();let mut specs=Vec::new();
+    for (a,b) in &pairs{
+        let args=[addr_word(a),addr_word(b)];
+        calls.push(read_call(UNI,"getPair(address,address)",&args));
+        specs.push((a.clone(),b.clone(),"uniswap_v2",None));
+        for stable in [false,true]{
+            calls.push(read_call(AERO,"getPool(address,address,bool)",&[args[0].clone(),args[1].clone(),num_word(stable as u128)]));
+            specs.push((a.clone(),b.clone(),if stable{"aerodrome_stable"}else{"aerodrome_volatile"},None));
+        }
+        for tier in V3_TIERS{
+            calls.push(read_call(UNI_V3_FACTORY,"getPool(address,address,uint24)",&[args[0].clone(),args[1].clone(),num_word(tier)]));
+            specs.push((a.clone(),b.clone(),"uniswap_v3",Some(tier)));
+        }
+    }
+    let raw=rpc.many(&block,&calls).await?;
+    ensure!(raw.len()==specs.len(),"discovery count mismatch");
+    let mut seen=BTreeSet::new();let mut found=Vec::new();let mut meta=Vec::new();
+    for ((a,b,venue,tier),raw) in specs.into_iter().zip(raw.iter()){
+        let pool=address(raw)?;
+        if pool==ZERO{continue;}
+        ensure!(seen.insert(pool.clone()),"duplicate pool address");
+        meta.extend([read_call(&pool,"token0()",&[]),read_call(&pool,"token1()",&[])]);
+        if tier.is_some(){meta.extend([read_call(&pool,"fee()",&[]),read_call(&pool,"liquidity()",&[])]);}
+        else{
+            meta.push(read_call(&pool,"getReserves()",&[]));
+            if venue.starts_with("aerodrome"){meta.push(read_call(&pool,"stable()",&[]));}
+        }
+        found.push((a,b,venue,tier,pool));
+    }
+    let raw=rpc.many(&block,&meta).await?;
+    let mut cursor=0;let mut rows=Vec::new();
+    let mut edge_counts:BTreeMap<(String,String),usize>=BTreeMap::new();
+    for (a,b,venue,tier,pool) in found{
+        let t0=address(&raw[cursor])?;let t1=address(&raw[cursor+1])?;
+        ensure!((t0==a&&t1==b)||(t0==b&&t1==a),"pool pair mismatch");
+        let (active,metric)=if let Some(fee)=tier{
+            ensure!(number(&raw[cursor+2],0)?==fee,"fee mismatch");
+            let liquidity=number(&raw[cursor+3],0)?;cursor+=4;
+            (liquidity>0,json!({"active_liquidity_raw":liquidity.to_string()}))
+        }else{
+            let r0=number(&raw[cursor+2],0)?;let r1=number(&raw[cursor+2],1)?;
+            if venue.starts_with("aerodrome"){
+                ensure!(number(&raw[cursor+3],0)?==if venue=="aerodrome_stable"{1}else{0},"stable flag mismatch");cursor+=4;
+            }else{cursor+=3;}
+            (r0>0&&r1>0,json!({"reserve0_raw":r0.to_string(),"reserve1_raw":r1.to_string()}))
+        };
+        if active{*edge_counts.entry((a.clone(),b.clone())).or_default()+=1;}
+        rows.push(json!({"pool":pool,"token0":t0,"token1":t1,"venue":venue,"fee_hundredths_bps":tier.map(|n|n.to_string()),
+            "nonzero_liquidity_screen":active,"liquidity":metric,"inventory_only":true,"approved_for_quotes":false}));
+    }
+    ensure!(cursor==raw.len(),"metadata count mismatch");
+    let edge=|a:&str,b:&str|{
+        let key=if a<b{(a.to_owned(),b.to_owned())}else{(b.to_owned(),a.to_owned())};
+        edge_counts.get(&key).copied().unwrap_or(0)
+    };
+    let mut triangles=Vec::new();
+    for i in 0..tokens.len(){for j in i+1..tokens.len(){
+        let a=&tokens[i];let b=&tokens[j];
+        let counts=[edge(USDC,a),edge(a,b),edge(b,USDC)];
+        if counts.iter().all(|&n|n>0){
+            triangles.push(json!({"token_a":a,"token_b":b,"nonzero_pool_counts":counts,"structural_pool_triplets":counts.iter().product::<usize>()}));
+        }
+    }}
+    let check=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
+    ensure!(check["hash"]==json!(hash),"inventory anchor changed");
+    Ok(json!({"chain_id":8453,"block":block,"block_hash":hash,"requested_non_usdc_tokens":tokens.len(),
+        "token_pairs_checked":pairs.len(),"factory_slots_checked":pairs.len()*7,"distinct_pools":rows.len(),
+        "nonzero_liquidity_pools":rows.iter().filter(|r|r["nonzero_liquidity_screen"]==json!(true)).count(),
+        "non_usdc_pools":rows.iter().filter(|r|r["token0"]!=json!(USDC)&&r["token1"]!=json!(USDC)).count(),
+        "structural_triangles":triangles,"factory_mapping_verified":true,"inventory_only":true,"actual_trades":0,
+        "execution_verified":false,"pools":rows,"note":"Nonzero liquidity is not executable depth. Structural triangles only, no quotes or profit evidence. Slipstream not included in this initial inventory."}))
+}
+
 fn build_rpc()->Result<Rpc>{
     let limit=concurrency_limit(&env::var("RPC_MAX_IN_FLIGHT").unwrap_or_else(|_|"4".to_owned()))?;
     let spacing_ms:u64=env::var("RPC_MIN_INTERVAL_MS").unwrap_or_else(|_|"300".into()).parse()?;
@@ -881,6 +973,13 @@ fn build_rpc()->Result<Rpc>{
 #[tokio::main]
 async fn main()->Result<()>{
     let args:Vec<String>=env::args().skip(1).collect();
+    if args.first().map(String::as_str)==Some("--inventory-triangles"){
+        ensure!(args.len()==2,"usage: arbitrage-lab --inventory-triangles <2..4 comma-separated non-USDC tokens>");
+        let tokens=quote_tokens(&args[1])?;
+        let rpc=build_rpc()?;
+        println!("{}",serde_json::to_string_pretty(&triangle_inventory(&rpc,&tokens).await?)?);
+        return Ok(());
+    }
     if args.first().map(String::as_str)==Some("--inventory-slipstream"){
         ensure!(args.len()==2,"usage: arbitrage-lab --inventory-slipstream <comma-separated-token-addresses>");
         let tokens=quote_tokens(&args[1])?;
@@ -991,6 +1090,14 @@ mod tests {
         assert_eq!(parse_tick_spacings(&encode(vec![Token::Int(100u64.into()),Token::Int(1u64.into())])).unwrap(),vec![1,100]);
         assert!(parse_tick_spacings(&encode(vec![Token::Int(0u64.into())])).is_err());
         assert!(parse_tick_spacings(&encode(vec![Token::Int(1u64.into()),Token::Int(1u64.into())])).is_err());
+    }
+    #[test] fn triangle_pair_bounds_and_uniqueness(){
+        let tokens=quote_tokens(&format!("{WETH},0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf")).unwrap();
+        let pairs=triangle_pairs(&tokens).unwrap();
+        assert_eq!(pairs.len(),3);
+        assert!(pairs.iter().all(|(a,b)|a<b));
+        assert_eq!(pairs.iter().filter(|(a,b)|a==USDC||b==USDC).count(),2);
+        assert!(triangle_pairs(&[WETH.to_owned()]).is_err());
     }
     #[test] fn invalid_word() {assert!(number("0x",0).is_err());}
 }
