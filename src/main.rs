@@ -73,7 +73,7 @@ fn retryable_rpc_error(error:&Value)->bool{
     // uses a generic server error code. Provider text is never logged.
     if message.contains("revert") || message.contains("invalid argument") || message.contains("invalid params"){return false;}
     matches!(code,Some(-32005)|Some(429)|Some(-32603)) ||
-        ["rate limit","too many requests","temporarily unavailable","request limit exceeded","server overloaded"].iter().any(|m|message.contains(m))
+        ["rate limit","too many requests","temporarily unavailable","request limit exceeded","server overloaded"].iter().any(|m|message.contains(*m))
 }
 struct Rpc { url: String, client: Client, permits: Semaphore, next_request: Mutex<AsyncInstant>, spacing: Duration, multicall: bool }
 impl Rpc {
