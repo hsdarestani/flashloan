@@ -69,6 +69,10 @@ The inventory CI now checks seven configured assets (WETH, cbBTC, USDbC, EURC, c
 
 Every discovered pool's USDC balance is read at the same pinned block. A coarse 1,000 USDC balance screen requires nonzero liquidity as well; this is neither total value locked nor executable depth. In particular, concentrated liquidity can be out of range. Candidates remain inventory-only until separately reviewed and integrated into the quote engine. Historical log scanning remains subject to RPC provider limits.
 
+## Experimental Aerodrome stable routes
+
+Set `BASE_ENABLE_STABLE=1` to opt in to four new quote-only paths: V2/stable and volatile/stable in both directions. Existing matched V2/volatile markets are required. Stable quotes use the native pool getAmountOut method, with token, reserve and stable-flag checks; the constant-product formula is used only for the V2 leg. Distinct pool addresses and the pinned block hash are verified. Failed quote groups are excluded and reported, not substituted with fabricated estimates. CI exercises EURC with the evidence analyzer. This mode is off by default and has not been deployed. Independent leg quotes are not proof of atomic execution.
+
 ## Evidence roadmap
 1. Compile/test and verify live RPC/pools; record coverage and failures.
 2. Async HTTP pipeline and bounded concurrency implemented. Add WebSocket events and verified pool discovery, including concentrated liquidity.
