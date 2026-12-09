@@ -351,7 +351,73 @@ async fn v3_rows(rpc:&Rpc,block:&str,markets:&[Market],base_rows:&[Value],enable
     Ok(out)
 }
 
-async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str,enable_v3:bool,enable_cross:bool,head_lag:u64)->Result<Vec<Value>>{
+// Experimental stable-pool paths. Use the pool's native quote function
+// rather than applying a constant-product formula to a stable invariant.
+async fn stable_rows(rpc:&Rpc,block:&str,markets:&[Market],base_rows:&[Value])->Result<Vec<Value>>{
+    let discovery:Vec<_>=markets.iter().map(|(token,_,_,_,_)|
+        read_call(AERO,"getPool(address,address,bool)",&[addr_word(USDC),addr_word(token),num_word(1)])).collect();
+    let raw=rpc.many(block,&discovery).await?;
+    let mut found=Vec::new();let mut metadata=Vec::new();
+    for (i,pool) in raw.iter().enumerate(){
+        let pool=address(pool)?;
+        if pool==ZERO{continue;}
+        ensure!(pool!=markets[i].1 && pool!=markets[i].2,"duplicate stable pool");
+        metadata.extend(reserve_calls(&pool));metadata.push(read_call(&pool,"stable()",&[]));
+        found.push((i,pool));
+    }
+    let raw=rpc.many(block,&metadata).await?;
+    let mut jobs=Vec::new();let mut inactive=0;let mut failed=0;let mut out=Vec::new();
+    let discovered=found.len();
+    for ((i,pool),fields) in found.into_iter().zip(raw.chunks_exact(4)){
+        let (token,_,volatile,ru,rw)=&markets[i];
+        let (r0,r1)=parse_reserves(&fields[..3],token)?;
+        ensure!(number(&fields[3],0)?==1,"unexpected stable flag");
+        if r0==0||r1==0{inactive+=1;continue;}
+        for base in base_rows.iter().filter(|r|r["quote_token"]==json!(token) && r["route"]==json!("uni-aero")){
+            let amount:u128=base["amount_micro_usdc"].as_str().context("missing amount")?.parse()?;
+            let first=v2_out(amount,*ru,*rw)?;
+            let volatile_first:u128=base["aero_first_out_raw"].as_str().context("missing volatile quote")?.parse()?;
+            if first==0||volatile_first==0{failed+=1;continue;}
+            jobs.push((base.clone(),pool.clone(),volatile.clone(),token.clone(),*ru,*rw,
+                read_call(&pool,"getAmountOut(uint256,address)",&[num_word(amount),addr_word(USDC)]),
+                read_call(&pool,"getAmountOut(uint256,address)",&[num_word(first),addr_word(token)]),
+                read_call(&pool,"getAmountOut(uint256,address)",&[num_word(volatile_first),addr_word(token)])));
+        }
+    }
+    for batch in jobs.chunks(4){
+        let calls:Vec<_>=batch.iter().flat_map(|j|[j.6.clone(),j.7.clone(),j.8.clone()]).collect();
+        let raw=match rpc.many(block,&calls).await{Ok(v)=>v,Err(e)=>{failed+=batch.len();eprintln!("stable quote batch excluded: {e}");continue;}};
+        for (job,values) in batch.iter().zip(raw.chunks_exact(3)){
+            let (base,pool,volatile,token,ru,rw,_,_,_)=job;
+            let parsed=(||->Result<_>{Ok((number(&values[0],0)?,number(&values[1],0)?,number(&values[2],0)?))})();
+            let (stable_first,uni_stable,volatile_stable)=match parsed{Ok(v)=>v,Err(_)=>{failed+=1;continue;}};
+            if stable_first==0{failed+=1;continue;}
+            let last=match rpc.many(block,&[read_call(volatile,"getAmountOut(uint256,address)",&[num_word(stable_first),addr_word(token)])]).await{
+                Ok(v)=>match number(&v[0],0){Ok(n)=>n,Err(_)=>{failed+=1;continue;}},
+                Err(e)=>{failed+=1;eprintln!("stable/volatile quote excluded: {e}");continue;}
+            };
+            let stable_uni=v2_out(stable_first,*rw,*ru)?;
+            let amount:u128=base["amount_micro_usdc"].as_str().context("missing amount")?.parse()?;
+            let fee:u128=base["loan_fee_bps"].as_str().context("missing premium")?.parse()?;
+            let cost:u128=base["assumed_other_cost_micro_usdc"].as_str().context("missing costs")?.parse()?;
+            for (route,returned,is_uni) in [("uni-stable",uni_stable,true),("stable-uni",stable_uni,true),
+                ("volatile-stable",volatile_stable,false),("stable-volatile",last,false)]{
+                let estimate=net(amount,returned,fee,cost)?;
+                let mut row=base.clone();
+                row.as_object_mut().context("invalid base row")?.remove(if is_uni{"aero_pool"}else{"uni_pool"});
+                row["stable_pool"]=json!(pool);row["route"]=json!(route);
+                row["kind"]=json!("stable_quote_only_not_execution");
+                row["returned_micro_usdc"]=json!(returned.to_string());
+                row["modeled_net_micro_usdc"]=json!(estimate.to_string());row["positive_estimate"]=json!(estimate>0);
+                out.push(row);
+            }
+        }
+    }
+    eprintln!("STABLE_COVERAGE {}",json!({"block":block,"discovered_pools":discovered,"inactive_pools":inactive,"failed_groups":failed,"quote_rows":out.len()}));
+    Ok(out)
+}
+
+async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str,enable_v3:bool,enable_cross:bool,head_lag:u64,enable_stable:bool)->Result<Vec<Value>>{
     let start=Instant::now();
     ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
     let head=rpc.request("eth_getBlockByNumber",json!([block_selector,false])).await?;
@@ -422,6 +488,10 @@ async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,toke
     if enable_v3{
         let v3=v3_rows(rpc,block,&markets,&rows,enable_cross).await?;
         rows.extend(v3);
+    }
+    if enable_stable{
+        let stable=stable_rows(rpc,block,&markets,&rows).await?;
+        rows.extend(stable);
     }
     let check=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
     ensure!(check["hash"]==json!(hash),"block changed during sampling");
@@ -651,9 +721,12 @@ async fn main()->Result<()>{
         "0"=>false,"1"=>true,_=>bail!("BASE_ENABLE_V3_AERO must be 0 or 1")
     };
     ensure!(!enable_cross || enable_v3,"V3/Aerodrome requires BASE_ENABLE_V3=1");
+    let enable_stable=match env::var("BASE_ENABLE_STABLE").unwrap_or_else(|_|"0".into()).as_str(){
+        "0"=>false,"1"=>true,_=>bail!("BASE_ENABLE_STABLE must be 0 or 1")
+    };
     let mut previous=String::new();
     loop {
-        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector,enable_v3,enable_cross,head_lag).await {
+        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector,enable_v3,enable_cross,head_lag,enable_stable).await {
             Ok(rows) if !rows.is_empty()=>{
                 let hash=rows[0]["block_hash"].as_str().context("missing hash")?;
                 for row in &rows {println!("{row}");}
