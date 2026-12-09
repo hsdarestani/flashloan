@@ -66,6 +66,15 @@ fn decode_multicall(raw:&str, expected:usize)->Result<Vec<String>>{
         }
     }).collect()
 }
+fn retryable_rpc_error(error:&Value)->bool{
+    let code=error["code"].as_i64();
+    let message=error["message"].as_str().unwrap_or("").to_ascii_lowercase();
+    // Do not retry contract reverts or invalid arguments, even if a provider
+    // uses a generic server error code. Provider text is never logged.
+    if message.contains("revert") || message.contains("invalid argument") || message.contains("invalid params"){return false;}
+    matches!(code,Some(-32005)|Some(429)|Some(-32603)) ||
+        ["rate limit","too many requests","temporarily unavailable","request limit exceeded","server overloaded"].iter().any(|m|message.contains(m))
+}
 struct Rpc { url: String, client: Client, permits: Semaphore, next_request: Mutex<AsyncInstant>, spacing: Duration, multicall: bool }
 impl Rpc {
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
@@ -94,7 +103,17 @@ impl Rpc {
                     }
                     ensure!(status.is_success(),"RPC HTTP status {status}");
                     let v:Value=response.json().await.map_err(|_|anyhow!("invalid RPC JSON"))?;
-                    ensure!(v["id"]==json!(1) && v.get("error").is_none(),"RPC rejected {method}");
+                    ensure!(v["id"]==json!(1),"RPC response ID mismatch");
+                    if let Some(error)=v.get("error"){
+                        let code=error["code"].as_i64().unwrap_or(0);
+                        if attempt<4 && retryable_rpc_error(error){
+                            let mut next=self.next_request.lock().await;
+                            *next=(*next).max(AsyncInstant::now()+Duration::from_secs(2u64<<attempt));
+                            eprintln!("RPC transient error: {method}, code {code}, retry {}",attempt+1);
+                            continue;
+                        }
+                        bail!("RPC rejected {method}, code {code}");
+                    }
                     return v.get("result").cloned().context("missing RPC result");
                 }
                 Err(e) => {
@@ -639,6 +658,13 @@ mod tests {
         let row=parse_pool_created(&log,&sig,15,20).unwrap();assert_eq!(row["pool"],pool);assert_eq!(row["approved_for_quotes"],false);
         assert!(parse_pool_created(&log,&sig,17,20).is_err());
         let mut removed=log;removed["removed"]=json!(true);assert!(parse_pool_created(&removed,&sig,15,20).is_err());
+    }
+    #[test] fn rpc_retry_classification(){
+        assert!(retryable_rpc_error(&json!({"code":-32005,"message":"limit exceeded"})));
+        assert!(retryable_rpc_error(&json!({"code":-32000,"message":"Too many requests"})));
+        assert!(!retryable_rpc_error(&json!({"code":-32000,"message":"execution reverted"})));
+        assert!(!retryable_rpc_error(&json!({"code":-32602,"message":"invalid params"})));
+        assert!(!retryable_rpc_error(&json!({"code":-32000,"message":"unclassified error"})));
     }
     #[test] fn invalid_word() {assert!(number("0x",0).is_err());}
 }
