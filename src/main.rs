@@ -428,7 +428,7 @@ fn slipstream_quote_call(quoter:&str,input:&str,output:&str,amount:u128,spacing:
     read_call(quoter,"quoteExactInputSingle((address,address,uint256,int24,uint160))",
         &[addr_word(input),addr_word(output),num_word(amount),num_word(spacing),num_word(0)])
 }
-async fn slipstream_rows(rpc:&Rpc,block:&str,hash:&str,markets:&[Market],base_rows:&[Value])->Result<Vec<Value>>{
+async fn slipstream_rows(rpc:&Rpc,block:&str,hash:&str,markets:&[Market],base_rows:&[Value],enable_cross:bool)->Result<Vec<Value>>{
     let tokens:Vec<_>=markets.iter().map(|m|m.0.clone()).collect();
     let inventory=slipstream_inventory_at(rpc,&tokens,block,hash).await?;
     let calls:Vec<_>=SLIPSTREAM_QUOTERS.iter().map(|q|read_call(q,"factory()",&[])).collect();
@@ -458,7 +458,7 @@ async fn slipstream_rows(rpc:&Rpc,block:&str,hash:&str,markets:&[Market],base_ro
                 slipstream_quote_call(quoter,token,USDC,first,spacing)));
         }
     }
-    let mut out=Vec::new();
+    let mut out=Vec::new();let mut cross_jobs=Vec::new();
     for batch in jobs.chunks(4){
         let calls:Vec<_>=batch.iter().flat_map(|j|[j.7.clone(),j.8.clone()]).collect();
         let raw=match rpc.many(block,&calls).await{
@@ -469,12 +469,23 @@ async fn slipstream_rows(rpc:&Rpc,block:&str,hash:&str,markets:&[Market],base_ro
             let parsed=(||->Result<_>{
                 let (mid,gas_first)=parse_v3_quote(&pair[0])?;
                 let (returned,gas_second)=parse_v3_quote(&pair[1])?;
-                Ok((v2_out(mid,*rw,*ru)?,gas_first,returned,gas_second))
+                Ok((v2_out(mid,*rw,*ru)?,gas_first,returned,gas_second,mid))
             })();
-            let (slip_uni,gas_first,uni_slip,gas_second)=match parsed{Ok(v)=>v,Err(e)=>{failed+=1;eprintln!("Slipstream quote excluded: {e}");continue;}};
+            let (slip_uni,gas_first,uni_slip,gas_second,mid)=match parsed{Ok(v)=>v,Err(e)=>{failed+=1;eprintln!("Slipstream quote excluded: {e}");continue;}};
             let amount:u128=base["amount_micro_usdc"].as_str().context("missing amount")?.parse()?;
             let fee:u128=base["loan_fee_bps"].as_str().context("missing premium")?.parse()?;
             let cost:u128=base["assumed_other_cost_micro_usdc"].as_str().context("missing costs")?.parse()?;
+            if enable_cross{
+                let aero=base["aero_pool"].as_str().context("missing Aerodrome pool")?;
+                let token=base["quote_token"].as_str().context("missing token")?;
+                ensure!(aero!=pool,"duplicate Slipstream and volatile pool");
+                let aero_mid:u128=base["aero_first_out_raw"].as_str().context("missing first leg")?.parse()?;
+                if aero_mid>0 && mid>0{
+                    cross_jobs.push((base.clone(),pool.clone(),factory.clone(),*quoter,*spacing,gas_first,
+                        read_call(aero,"getAmountOut(uint256,address)",&[num_word(mid),addr_word(token)]),
+                        slipstream_quote_call(quoter,token,USDC,aero_mid,*spacing)));
+                }
+            }
             for (route,returned,gas) in [("slipstream-uni",slip_uni,gas_first),("uni-slipstream",uni_slip,gas_second)]{
                 let estimate=net(amount,returned,fee,cost)?;
                 let mut row=base.clone();row.as_object_mut().context("invalid base row")?.remove("aero_pool");
@@ -487,11 +498,38 @@ async fn slipstream_rows(rpc:&Rpc,block:&str,hash:&str,markets:&[Market],base_ro
             }
         }
     }
-    eprintln!("SLIPSTREAM_COVERAGE {}",json!({"block":block,"screened_pools":considered,"failed_groups":failed,"quote_rows":out.len()}));
+    let base_count=out.len();
+    let mut cross_failed=0;
+    for batch in cross_jobs.chunks(4){
+        let calls:Vec<_>=batch.iter().flat_map(|j|[j.6.clone(),j.7.clone()]).collect();
+        let raw=match rpc.many(block,&calls).await{
+            Ok(v)=>v,Err(e)=>{cross_failed+=batch.len();eprintln!("Slipstream/volatile batch excluded: {e}");continue;}
+        };
+        for (job,pair) in batch.iter().zip(raw.chunks_exact(2)){
+            let (base,pool,factory,quoter,spacing,gas_first,_,_)=job;
+            let parsed=(||->Result<_>{Ok((number(&pair[0],0)?,parse_v3_quote(&pair[1])?))})();
+            let (slip_aero,(aero_slip,gas_second))=match parsed{Ok(v)=>v,Err(e)=>{cross_failed+=1;eprintln!("Slipstream/volatile quote excluded: {e}");continue;}};
+            let amount:u128=base["amount_micro_usdc"].as_str().context("missing amount")?.parse()?;
+            let fee:u128=base["loan_fee_bps"].as_str().context("missing premium")?.parse()?;
+            let cost:u128=base["assumed_other_cost_micro_usdc"].as_str().context("missing costs")?.parse()?;
+            for (route,returned,gas) in [("slipstream-aero",slip_aero,*gas_first),("aero-slipstream",aero_slip,gas_second)]{
+                let estimate=net(amount,returned,fee,cost)?;
+                let mut row=base.clone();row.as_object_mut().context("invalid base row")?.remove("uni_pool");
+                row["kind"]=json!("slipstream_aero_quote_only_not_execution");row["route"]=json!(route);
+                row["slipstream_pool"]=json!(pool);row["slipstream_factory"]=json!(factory);
+                row["slipstream_quoter"]=json!(quoter);row["slipstream_tick_spacing"]=json!(spacing.to_string());
+                row["slipstream_quoter_gas_units"]=json!(gas.to_string());
+                row["returned_micro_usdc"]=json!(returned.to_string());row["modeled_net_micro_usdc"]=json!(estimate.to_string());
+                row["positive_estimate"]=json!(estimate>0);out.push(row);
+            }
+        }
+    }
+    if enable_cross{eprintln!("SLIPSTREAM_AERO_COVERAGE {}",json!({"block":block,"quote_rows":out.len()-base_count,"failed_groups":cross_failed}));}
+    eprintln!("SLIPSTREAM_COVERAGE {}",json!({"block":block,"screened_pools":considered,"failed_groups":failed,"quote_rows":base_count}));
     Ok(out)
 }
 
-async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str,enable_v3:bool,enable_cross:bool,head_lag:u64,enable_stable:bool,enable_slipstream:bool)->Result<Vec<Value>>{
+async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str,enable_v3:bool,enable_cross:bool,head_lag:u64,enable_stable:bool,enable_slipstream:bool,enable_slipstream_cross:bool)->Result<Vec<Value>>{
     let start=Instant::now();
     ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
     let head=rpc.request("eth_getBlockByNumber",json!([block_selector,false])).await?;
@@ -568,7 +606,7 @@ async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,toke
         rows.extend(stable);
     }
     if enable_slipstream{
-        let slip=slipstream_rows(rpc,block,hash,&markets,&rows).await?;
+        let slip=slipstream_rows(rpc,block,hash,&markets,&rows,enable_slipstream_cross).await?;
         rows.extend(slip);
     }
     let check=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
@@ -895,9 +933,13 @@ async fn main()->Result<()>{
     let enable_slipstream=match env::var("BASE_ENABLE_SLIPSTREAM").unwrap_or_else(|_|"0".into()).as_str(){
         "0"=>false,"1"=>true,_=>bail!("BASE_ENABLE_SLIPSTREAM must be 0 or 1")
     };
+    let enable_slipstream_cross=match env::var("BASE_ENABLE_SLIPSTREAM_AERO").unwrap_or_else(|_|"0".into()).as_str(){
+        "0"=>false,"1"=>true,_=>bail!("BASE_ENABLE_SLIPSTREAM_AERO must be 0 or 1")
+    };
+    ensure!(!enable_slipstream_cross || enable_slipstream,"Slipstream/Aerodrome requires BASE_ENABLE_SLIPSTREAM=1");
     let mut previous=String::new();
     loop {
-        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector,enable_v3,enable_cross,head_lag,enable_stable,enable_slipstream).await {
+        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector,enable_v3,enable_cross,head_lag,enable_stable,enable_slipstream,enable_slipstream_cross).await {
             Ok(rows) if !rows.is_empty()=>{
                 let hash=rows[0]["block_hash"].as_str().context("missing hash")?;
                 for row in &rows {println!("{row}");}
