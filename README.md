@@ -59,6 +59,10 @@ cargo run --release -- --inventory-configured 0x42000000000000000000000000000000
 
 This one-shot inventory checks seven factory slots per configured token: Uniswap V2, four Uniswap V3 fee tiers, and Aerodrome stable and volatile. Existing pools are discovered independently of their creation dates. Token ordering, V3 fee and Aerodrome stability flags are checked at a single block; reserves or active liquidity are screened for nonzero values. A nonzero screen does not imply usable liquidity or execution feasibility. All rows remain inventory-only. The EURC address is documented by Circle at https://developers.circle.com/stablecoins/eurc-contract-addresses. Live CI jobs run sequentially within a workflow and the log inventory uses slower request pacing to respect the public endpoint. A provider quota error still fails the test; no synthetic inventory is substituted.
 
+## Observation consistency
+
+`BASE_HEAD_LAG_BLOCKS` is an optional integer from 0 to 100 (default 0). When sampling latest, the collector may pin observations to a block behind the current head; it verifies the returned height and hash and records the configured lag in every row. Explicit fixed block selection and a nonzero lag are mutually exclusive. CI uses an eight-block lag for quote smoke checks to reduce transient missing-state failures across public RPC nodes. This is a research stability setting, not a latency improvement or guarantee of finality; older samples are less useful for timely execution. Missing-block messages receive bounded retries, whereas unclassified -32001 errors and contract reverts remain failures.
+
 ## Evidence roadmap
 1. Compile/test and verify live RPC/pools; record coverage and failures.
 2. Async HTTP pipeline and bounded concurrency implemented. Add WebSocket events and verified pool discovery, including concentrated liquidity.
