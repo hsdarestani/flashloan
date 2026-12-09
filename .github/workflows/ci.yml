@@ -134,9 +134,9 @@ jobs:
           cat cross-evidence.json
       - name: Validate stable-pool research with EURC on Base
         env:
-          BASE_ENABLE_V3: 0
-          BASE_ENABLE_STABLE: 1
-          BASE_QUOTE_TOKENS: 0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42
+          BASE_ENABLE_V3: '0'
+          BASE_ENABLE_STABLE: '1'
+          BASE_QUOTE_TOKENS: '0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42'
         run: |
           set -euo pipefail
           timeout 240 target/release/arbitrage-lab auto 500000 > stable.jsonl
