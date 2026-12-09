@@ -202,3 +202,26 @@ jobs:
           name: configured-pool-inventory
           path: configured.json
           retention-days: 7
+
+  slipstream-inventory:
+    runs-on: ubuntu-latest
+    needs: configured-pool-inventory
+    timeout-minutes: 8
+    env:
+      BASE_RPC_URL: https://mainnet.base.org
+      RPC_MAX_IN_FLIGHT: 1
+      RPC_MIN_INTERVAL_MS: 1500
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release
+      - name: Inventory three official Slipstream factory generations
+        run: |
+          timeout 240 target/release/arbitrage-lab --inventory-slipstream 0x4200000000000000000000000000000000000006,0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf,0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca,0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42,0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22,0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452,0x04c0599ae5a44757c0af6f9ec3b93da8976c150a > slipstream.json
+          jq -e '.chain_id == 8453 and .requested_tokens == 7 and (.factories|length)==3 and .factory_mapping_verified == true and .distinct_pools > 0 and (.distinct_pools == (.pools|length)) and (([.pools[].pool]|unique|length)==.distinct_pools) and .execution_verified == false and all(.pools[]; .approved_for_quotes == false)' slipstream.json
+          jq 'del(.pools)' slipstream.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slipstream-pool-inventory
+          path: slipstream.json
+          retention-days: 7
