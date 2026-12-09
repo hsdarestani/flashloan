@@ -51,6 +51,14 @@ cargo run --release -- --inventory 2000 > inventory.json
 
 Scans recent USDC pair creation events emitted by the official Uniswap V3 factory, using 500-block chunks and a 100-block head delay. The lookback is bounded to 10,000 blocks per invocation. Candidate pool addresses are independently checked against the factory mapping at the end of the range and the anchor hash is rechecked. This delay is not proof of finality; the scan is only a recent creation inventory, not all existing pools. Candidate tokens are unapproved for quoting and no token transfers, swaps, or trading are performed. Liquidity and token safety require separate review. CI verifies the bounded range and report schema; zero newly created pools is a valid result.
 
+## Existing-pool inventory for configured assets
+
+```sh
+cargo run --release -- --inventory-configured 0x4200000000000000000000000000000000000006,0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf,0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca,0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42
+```
+
+This one-shot inventory checks seven factory slots per configured token: Uniswap V2, four Uniswap V3 fee tiers, and Aerodrome stable and volatile. Existing pools are discovered independently of their creation dates. Token ordering, V3 fee and Aerodrome stability flags are checked at a single block; reserves or active liquidity are screened for nonzero values. A nonzero screen does not imply usable liquidity or execution feasibility. All rows remain inventory-only. The EURC address is documented by Circle at https://developers.circle.com/stablecoins/eurc-contract-addresses. Live CI jobs run sequentially within a workflow and the log inventory uses slower request pacing to respect the public endpoint. A provider quota error still fails the test; no synthetic inventory is substituted.
+
 ## Evidence roadmap
 1. Compile/test and verify live RPC/pools; record coverage and failures.
 2. Async HTTP pipeline and bounded concurrency implemented. Add WebSocket events and verified pool discovery, including concentrated liquidity.
