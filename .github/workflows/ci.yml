@@ -132,6 +132,18 @@ jobs:
           target/release/evidence_report < cross.jsonl > cross-evidence.json
           jq -e '.unique_rows==90 and .actual_trades==0 and .execution_verified==false' cross-evidence.json
           cat cross-evidence.json
+      - name: Validate stable-pool research with EURC on Base
+        env:
+          BASE_ENABLE_V3: 0
+          BASE_ENABLE_STABLE: 1
+          BASE_QUOTE_TOKENS: 0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42
+        run: |
+          set -euo pipefail
+          timeout 240 target/release/arbitrage-lab auto 500000 > stable.jsonl
+          jq -es '([.[]|select(.kind=="quote_only_not_execution")]|length)==10 and ([.[]|select(.kind=="stable_quote_only_not_execution")]|length)==20 and (map(.block_hash)|unique|length)==1 and all(.[]; .execution_verified==false) and all(.[]|select(.kind=="stable_quote_only_not_execution"); (.stable_pool != (.uni_pool // .aero_pool)) and (.route|IN("uni-stable","stable-uni","volatile-stable","stable-volatile")))' stable.jsonl
+          target/release/evidence_report < stable.jsonl > stable-evidence.json
+          jq -e '.unique_rows==30 and .actual_trades==0 and .execution_verified==false' stable-evidence.json
+          cat stable-evidence.json
       - uses: actions/upload-artifact@v4
         with:
           name: v3-read-only-observations
@@ -139,6 +151,8 @@ jobs:
             v3.jsonl
             cross.jsonl
             cross-evidence.json
+            stable.jsonl
+            stable-evidence.json
           retention-days: 7
 
   pool-inventory:
