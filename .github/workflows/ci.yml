@@ -31,6 +31,7 @@ jobs:
       BASE_RPC_URL: https://mainnet.base.org
       RPC_MIN_INTERVAL_MS: 300
       RPC_READ_MODE: multicall
+      BASE_HEAD_LAG_BLOCKS: 8
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
@@ -60,7 +61,8 @@ jobs:
       - name: Compare exact outputs at the same Base block
         run: |
           set -euo pipefail
-          export BASE_OBSERVATION_BLOCK="$(curl --fail --silent --show-error --max-time 20 --retry 2 -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' "$BASE_RPC_URL" | jq -er '.result | select(test("^0x[0-9a-fA-F]+$"))')"
+          head="$(curl --fail --silent --show-error --max-time 20 --retry 2 -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' "$BASE_RPC_URL" | jq -er '.result | select(test("^0x[0-9a-fA-F]+$"))')"
+          export BASE_OBSERVATION_BLOCK="$(printf '0x%x' "$((head - 8))")"
           RPC_READ_MODE=direct timeout 180 target/release/arbitrage-lab auto 500000 > direct.jsonl
           RPC_READ_MODE=multicall timeout 180 target/release/arbitrage-lab auto 500000 > multicall.jsonl
           jq -csS 'map(del(.sample_latency_ms,.read_mode)) | sort_by(.quote_token,.route,.amount_micro_usdc)' direct.jsonl > direct.compare
@@ -109,6 +111,7 @@ jobs:
       RPC_MIN_INTERVAL_MS: 500
       RPC_READ_MODE: multicall
       BASE_ENABLE_V3: 1
+      BASE_HEAD_LAG_BLOCKS: 8
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
@@ -140,7 +143,8 @@ jobs:
 
   pool-inventory:
     runs-on: ubuntu-latest
-    needs: configured-pool-inventory
+    needs: [configured-pool-inventory, v3-live-smoke]
+    if: ${{ always() && needs.configured-pool-inventory.result == 'success' }}
     timeout-minutes: 8
     env:
       BASE_RPC_URL: https://mainnet.base.org
@@ -163,7 +167,7 @@ jobs:
 
   configured-pool-inventory:
     runs-on: ubuntu-latest
-    needs: v3-live-smoke
+    needs: test
     timeout-minutes: 8
     env:
       BASE_RPC_URL: https://mainnet.base.org
