@@ -73,7 +73,7 @@ fn retryable_rpc_error(error:&Value)->bool{
     // uses a generic server error code. Provider text is never logged.
     if message.contains("revert") || message.contains("invalid argument") || message.contains("invalid params"){return false;}
     matches!(code,Some(-32005)|Some(429)|Some(-32603)) ||
-        ["rate limit","too many requests","temporarily unavailable","request limit exceeded","server overloaded"].iter().any(|m|message.contains(*m))
+        ["rate limit","too many requests","temporarily unavailable","request limit exceeded","server overloaded","header not found","block not found","unknown block","block is not available","state is not available"].iter().any(|m|message.contains(*m))
 }
 struct Rpc { url: String, client: Client, permits: Semaphore, next_request: Mutex<AsyncInstant>, spacing: Duration, multicall: bool }
 impl Rpc {
@@ -351,10 +351,17 @@ async fn v3_rows(rpc:&Rpc,block:&str,markets:&[Market],base_rows:&[Value],enable
     Ok(out)
 }
 
-async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str,enable_v3:bool,enable_cross:bool)->Result<Vec<Value>>{
+async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str,enable_v3:bool,enable_cross:bool,head_lag:u64)->Result<Vec<Value>>{
     let start=Instant::now();
     ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
-    let b=rpc.request("eth_getBlockByNumber",json!([block_selector,false])).await?;
+    let head=rpc.request("eth_getBlockByNumber",json!([block_selector,false])).await?;
+    let head_height=quantity(head["number"].as_str().context("missing head height")?)?;
+    let b=if block_selector=="latest" && head_lag>0{
+        let selected=lagged_height(head_height,head_lag)?;
+        rpc.request("eth_getBlockByNumber",json!([format!("0x{selected:x}"),false])).await?
+    }else{head};
+    let selected_height=quantity(b["number"].as_str().context("missing selected height")?)?;
+    ensure!(selected_height==lagged_height(head_height,head_lag)?,"RPC returned wrong block height");
     let block=b["number"].as_str().context("missing height")?;
     let hash=b["hash"].as_str().context("missing hash")?;
     let timestamp=b["timestamp"].as_str().context("missing block timestamp")?;
@@ -422,12 +429,17 @@ async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,toke
     for row in &mut rows{
         row["sample_latency_ms"]=json!(latency);
         row["read_mode"]=json!(if rpc.multicall{"multicall"}else{"direct"});
+        row["configured_head_lag_blocks"]=json!(head_lag);
     }
     Ok(rows)
 }
 // Inventory is deliberately separate from quote selection: unknown tokens are
 // recorded as candidates only. It never calls token methods or executes swaps.
 const POOL_CREATED:&str="PoolCreated(address,address,uint24,int24,address)";
+fn lagged_height(head:u64,lag:u64)->Result<u64>{
+    ensure!(lag<=100,"head lag exceeds 100 blocks");
+    head.checked_sub(lag).context("head lower than configured lag")
+}
 fn quantity(raw:&str)->Result<u64>{
     let value=raw.strip_prefix("0x").context("missing quantity prefix")?;
     ensure!(!value.is_empty(),"empty quantity");
@@ -610,6 +622,9 @@ async fn main()->Result<()>{
     let interval=args.get(2).map(|s|s.parse::<u64>()).transpose()?;
     if let Some(s)=interval {ensure!(s>=2,"minimum poll interval 2 seconds");}
     let block_selector=env::var("BASE_OBSERVATION_BLOCK").unwrap_or_else(|_|"latest".into());
+    let head_lag:u64=env::var("BASE_HEAD_LAG_BLOCKS").unwrap_or_else(|_|"0".into()).parse()?;
+    ensure!(head_lag<=100,"BASE_HEAD_LAG_BLOCKS must be 0..100");
+    ensure!(block_selector=="latest" || head_lag==0,"fixed block and head lag are mutually exclusive");
     if block_selector!="latest"{
         let hex=block_selector.strip_prefix("0x").context("block must be a hex quantity")?;
         ensure!(!hex.is_empty() && u64::from_str_radix(hex,16).is_ok(),"invalid block height");
@@ -626,7 +641,7 @@ async fn main()->Result<()>{
     ensure!(!enable_cross || enable_v3,"V3/Aerodrome requires BASE_ENABLE_V3=1");
     let mut previous=String::new();
     loop {
-        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector,enable_v3,enable_cross).await {
+        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector,enable_v3,enable_cross,head_lag).await {
             Ok(rows) if !rows.is_empty()=>{
                 let hash=rows[0]["block_hash"].as_str().context("missing hash")?;
                 for row in &rows {println!("{row}");}
@@ -665,6 +680,13 @@ mod tests {
         assert!(!retryable_rpc_error(&json!({"code":-32000,"message":"execution reverted"})));
         assert!(!retryable_rpc_error(&json!({"code":-32602,"message":"invalid params"})));
         assert!(!retryable_rpc_error(&json!({"code":-32000,"message":"unclassified error"})));
+    }
+    #[test] fn head_lag_bounds(){
+        assert_eq!(lagged_height(1000,8).unwrap(),992);
+        assert!(lagged_height(1,8).is_err());
+        assert!(lagged_height(1000,101).is_err());
+        assert!(retryable_rpc_error(&json!({"code":-32001,"message":"header not found"})));
+        assert!(!retryable_rpc_error(&json!({"code":-32001,"message":"unknown resource"})));
     }
     #[test] fn invalid_word() {assert!(number("0x",0).is_err());}
 }
