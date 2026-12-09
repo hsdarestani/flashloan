@@ -46,6 +46,30 @@ type Key=(String,String,String,String,String,u128);
 type Group=(String,String,String,String,String);
 const COSTS:[u128;6]=[0,50_000,100_000,250_000,500_000,1_000_000];
 
+#[derive(Default)]
+struct Breakdown {
+    quote_rows:usize,
+    block_routes:usize,
+    positive_before_costs:usize,
+    positive_after_50c:usize,
+    best_headroom:Option<i128>,
+}
+impl Breakdown{
+    fn add_group(&mut self,headroom:i128){
+        self.block_routes+=1;
+        self.positive_before_costs+=usize::from(headroom>0);
+        self.positive_after_50c+=usize::from(headroom>500_000);
+        self.best_headroom=Some(self.best_headroom.map_or(headroom,|v|v.max(headroom)));
+    }
+    fn report(&self)->Value{
+        json!({"eligible_quote_rows":self.quote_rows,
+            "distinct_block_route_groups":self.block_routes,
+            "positive_groups_before_other_costs":self.positive_before_costs,
+            "positive_groups_after_50c":self.positive_after_50c,
+            "best_before_other_costs_micro_usdc":self.best_headroom.map(|v|v.to_string())})
+    }
+}
+
 fn analyze(input:impl BufRead)->Result<Value>{
     let mut rows:BTreeMap<Key,Quote>=BTreeMap::new();
     let mut hashes:BTreeMap<u64,BTreeSet<String>>=BTreeMap::new();
@@ -66,16 +90,27 @@ fn analyze(input:impl BufRead)->Result<Value>{
     let conflicts:BTreeSet<_>=hashes.iter().filter(|(_,hs)|hs.len()>1).map(|(h,_)|*h).collect();
     let mut groups:BTreeMap<Group,i128>=BTreeMap::new();
     let mut eligible=0;let mut excluded=0;
+    let mut lender_excluded=0;
+    let mut by_asset:BTreeMap<String,Breakdown>=BTreeMap::new();
+    let mut by_route:BTreeMap<String,Breakdown>=BTreeMap::new();
     let mut best=None::<i128>;
     for q in rows.values(){
         if conflicts.contains(&q.height){excluded+=1;continue;}
-        if !q.eligible{continue;}
+        if !q.eligible{lender_excluded+=1;continue;}
         eligible+=1;
+        by_asset.entry(q.token.clone()).or_default().quote_rows+=1;
+        by_route.entry(q.route.clone()).or_default().quote_rows+=1;
         let headroom=net(q.amount,q.returned,q.bps,0)?;
         best=Some(best.map_or(headroom,|n|n.max(headroom)));
         let key=(q.hash.clone(),q.token.clone(),q.pool_a.clone(),q.pool_b.clone(),q.route.clone());
         groups.entry(key).and_modify(|v|*v=(*v).max(headroom)).or_insert(headroom);
     }
+    for ((_,token,_,_,route),&headroom) in &groups{
+        by_asset.entry(token.clone()).or_default().add_group(headroom);
+        by_route.entry(route.clone()).or_default().add_group(headroom);
+    }
+    let asset_breakdown:Vec<_>=by_asset.into_iter().map(|(asset,stats)|json!({"quote_token":asset,"metrics":stats.report()})).collect();
+    let route_breakdown:Vec<_>=by_route.into_iter().map(|(route,stats)|json!({"route":route,"metrics":stats.report()})).collect();
     let scenarios:Vec<_>=COSTS.iter().map(|&cost|{
         let positive=groups.values().filter(|&&gross|gross>cost as i128).count();
         let best_net=best.map(|gross|(gross-cost as i128).to_string());
@@ -83,7 +118,8 @@ fn analyze(input:impl BufRead)->Result<Value>{
     }).collect();
     Ok(json!({"unique_rows":rows.len(),"duplicate_rows":duplicates,"conflicting_heights":conflicts.len(),"excluded_rows":excluded,
         "eligible_rows":eligible,"distinct_block_route_groups":groups.len(),"best_before_other_costs_micro_usdc":best.map(|v|v.to_string()),
-        "cost_scenarios":scenarios,"execution_verified":false,"actual_trades":0,
+        "cost_scenarios":scenarios,"asset_breakdown":asset_breakdown,"route_breakdown":route_breakdown,
+        "lender_excluded_rows":lender_excluded,"execution_verified":false,"actual_trades":0,
         "note":"Each block-route group uses its best sampled size; groups across blocks may represent the same opportunity. Costs are hypothetical, not gas estimates. Conflicting hashes are excluded, but canonicality is not independently verified."}))
 }
 fn main()->Result<()>{
@@ -116,6 +152,29 @@ mod tests{
         assert_eq!(r["best_before_other_costs_micro_usdc"],"200000");
         assert_eq!(r["cost_scenarios"][2]["positive_block_route_groups"],1);
         assert_eq!(r["cost_scenarios"][3]["positive_block_route_groups"],0);
+    }
+    #[test]fn breakdown_counts_groups_not_sample_sizes(){
+        let a=row(1_000_000,1_100_500,&hash("a"));
+        let b=row(2_000_000,2_501_000,&hash("a"));
+        let mut c=row(1_000_000,1_600_500,&hash("a"));
+        c["quote_token"]=json!(format!("0x{}","4".repeat(40)));
+        c["route"]=json!("aero-uni");
+        let mut d=row(3_000_000,4_000_000,&hash("a"));
+        d["passes_basic_lender_screen"]=json!(false);
+        let r=run(&[a.clone(),a,b,c,d]).unwrap();
+        assert_eq!(r["eligible_rows"],3);
+        assert_eq!(r["lender_excluded_rows"],1);
+        assert_eq!(r["distinct_block_route_groups"],2);
+        let routes=r["route_breakdown"].as_array().unwrap();
+        assert_eq!(routes.len(),2);
+        let uni=routes.iter().find(|r|r["route"]=="uni-aero").unwrap();
+        assert_eq!(uni["metrics"]["eligible_quote_rows"],2);
+        assert_eq!(uni["metrics"]["distinct_block_route_groups"],1);
+        assert_eq!(uni["metrics"]["positive_groups_after_50c"],0);
+        assert_eq!(uni["metrics"]["best_before_other_costs_micro_usdc"],"500000");
+        let aero=routes.iter().find(|r|r["route"]=="aero-uni").unwrap();
+        assert_eq!(aero["metrics"]["positive_groups_after_50c"],1);
+        assert_eq!(r["asset_breakdown"].as_array().unwrap().len(),2);
     }
     #[test]fn excludes_conflicting_blocks(){
         let r=run(&[row(1_000_000,1_100_500,&hash("a")),row(1_000_000,1_100_500,&hash("b"))]).unwrap();
