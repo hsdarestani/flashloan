@@ -417,7 +417,81 @@ async fn stable_rows(rpc:&Rpc,block:&str,markets:&[Market],base_rows:&[Value])->
     Ok(out)
 }
 
-async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str,enable_v3:bool,enable_cross:bool,head_lag:u64,enable_stable:bool)->Result<Vec<Value>>{
+// Each Quoter is paired with its own factory; verify this relationship on chain.
+// Sources: https://github.com/aerodrome-finance/slipstream (deployments, IQuoterV2).
+const SLIPSTREAM_QUOTERS:[&str;3]=[
+    "0x254cf9e1e6e233aa1ac962cb9b05b2cfeaae15b0",
+    "0x3d4c22254f86f64b7ec90ab8f7aec1fbfd271c6c",
+    "0x514c8b5f54112481e28028f1166bd78501089259"
+];
+fn slipstream_quote_call(quoter:&str,input:&str,output:&str,amount:u128,spacing:u128)->ReadCall{
+    read_call(quoter,"quoteExactInputSingle((address,address,uint256,int24,uint160))",
+        &[addr_word(input),addr_word(output),num_word(amount),num_word(spacing),num_word(0)])
+}
+async fn slipstream_rows(rpc:&Rpc,block:&str,hash:&str,markets:&[Market],base_rows:&[Value])->Result<Vec<Value>>{
+    let tokens:Vec<_>=markets.iter().map(|m|m.0.clone()).collect();
+    let inventory=slipstream_inventory_at(rpc,&tokens,block,hash).await?;
+    let calls:Vec<_>=SLIPSTREAM_QUOTERS.iter().map(|q|read_call(q,"factory()",&[])).collect();
+    let raw=rpc.many(block,&calls).await?;
+    ensure!(raw.len()==SLIPSTREAM_FACTORIES.len(),"quoter factory count mismatch");
+    for (factory,raw) in SLIPSTREAM_FACTORIES.iter().zip(raw.iter()){
+        ensure!(address(raw)?==*factory,"Slipstream quoter factory mismatch");
+    }
+    let mut jobs=Vec::new();let mut considered=0;let mut failed=0;
+    for pool in inventory["pools"].as_array().context("missing Slipstream pools")?{
+        if pool["balance_screen_1000_usdc"]!=json!(true){continue;}
+        let token=pool["quote_token"].as_str().context("missing token")?;
+        let pool_address=pool["pool"].as_str().context("missing pool")?;
+        let factory=pool["deployed_factory"].as_str().context("missing deployment factory")?;
+        let generation=SLIPSTREAM_FACTORIES.iter().position(|f|*f==factory).context("unknown deployment factory")?;
+        let quoter=SLIPSTREAM_QUOTERS[generation];
+        let spacing:u128=pool["tick_spacing"].as_str().context("missing spacing")?.parse()?;
+        let (_,uni,_,ru,rw)=markets.iter().find(|m|m.0==token).context("missing matched market")?;
+        ensure!(uni!=pool_address,"duplicate V2 and Slipstream pool");
+        considered+=1;
+        for base in base_rows.iter().filter(|r|r["quote_token"]==json!(token) && r["route"]==json!("uni-aero")){
+            let amount:u128=base["amount_micro_usdc"].as_str().context("missing amount")?.parse()?;
+            let first=v2_out(amount,*ru,*rw)?;
+            if first==0{failed+=1;continue;}
+            jobs.push((base.clone(),pool_address.to_owned(),factory.to_owned(),quoter,spacing,*ru,*rw,
+                slipstream_quote_call(quoter,USDC,token,amount,spacing),
+                slipstream_quote_call(quoter,token,USDC,first,spacing)));
+        }
+    }
+    let mut out=Vec::new();
+    for batch in jobs.chunks(4){
+        let calls:Vec<_>=batch.iter().flat_map(|j|[j.7.clone(),j.8.clone()]).collect();
+        let raw=match rpc.many(block,&calls).await{
+            Ok(v)=>v,Err(e)=>{failed+=batch.len();eprintln!("Slipstream quote batch excluded: {e}");continue;}
+        };
+        for (job,pair) in batch.iter().zip(raw.chunks_exact(2)){
+            let (base,pool,factory,quoter,spacing,ru,rw,_,_)=job;
+            let parsed=(||->Result<_>{
+                let (mid,gas_first)=parse_v3_quote(&pair[0])?;
+                let (returned,gas_second)=parse_v3_quote(&pair[1])?;
+                Ok((v2_out(mid,*rw,*ru)?,gas_first,returned,gas_second))
+            })();
+            let (slip_uni,gas_first,uni_slip,gas_second)=match parsed{Ok(v)=>v,Err(e)=>{failed+=1;eprintln!("Slipstream quote excluded: {e}");continue;}};
+            let amount:u128=base["amount_micro_usdc"].as_str().context("missing amount")?.parse()?;
+            let fee:u128=base["loan_fee_bps"].as_str().context("missing premium")?.parse()?;
+            let cost:u128=base["assumed_other_cost_micro_usdc"].as_str().context("missing costs")?.parse()?;
+            for (route,returned,gas) in [("slipstream-uni",slip_uni,gas_first),("uni-slipstream",uni_slip,gas_second)]{
+                let estimate=net(amount,returned,fee,cost)?;
+                let mut row=base.clone();row.as_object_mut().context("invalid base row")?.remove("aero_pool");
+                row["kind"]=json!("slipstream_quote_only_not_execution");row["route"]=json!(route);
+                row["slipstream_pool"]=json!(pool);row["slipstream_factory"]=json!(factory);
+                row["slipstream_quoter"]=json!(quoter);row["slipstream_tick_spacing"]=json!(spacing.to_string());
+                row["slipstream_quoter_gas_units"]=json!(gas.to_string());
+                row["returned_micro_usdc"]=json!(returned.to_string());row["modeled_net_micro_usdc"]=json!(estimate.to_string());
+                row["positive_estimate"]=json!(estimate>0);out.push(row);
+            }
+        }
+    }
+    eprintln!("SLIPSTREAM_COVERAGE {}",json!({"block":block,"screened_pools":considered,"failed_groups":failed,"quote_rows":out.len()}));
+    Ok(out)
+}
+
+async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,tokens:&[String],block_selector:&str,enable_v3:bool,enable_cross:bool,head_lag:u64,enable_stable:bool,enable_slipstream:bool)->Result<Vec<Value>>{
     let start=Instant::now();
     ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
     let head=rpc.request("eth_getBlockByNumber",json!([block_selector,false])).await?;
@@ -492,6 +566,10 @@ async fn snapshot(rpc:&Rpc,assumed_fee:Option<u128>,cost:u128,previous:&str,toke
     if enable_stable{
         let stable=stable_rows(rpc,block,&markets,&rows).await?;
         rows.extend(stable);
+    }
+    if enable_slipstream{
+        let slip=slipstream_rows(rpc,block,hash,&markets,&rows).await?;
+        rows.extend(slip);
     }
     let check=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
     ensure!(check["hash"]==json!(hash),"block changed during sampling");
@@ -692,13 +770,16 @@ fn parse_tick_spacings(raw:&str)->Result<Vec<u128>>{
     out.sort_unstable();Ok(out)
 }
 async fn slipstream_inventory(rpc:&Rpc,tokens:&[String])->Result<Value>{
-    use std::collections::{BTreeMap,BTreeSet};
     ensure!(rpc.request("eth_chainId",json!([])).await?==json!("0x2105"),"expected Base mainnet");
     let head=rpc.request("eth_getBlockByNumber",json!(["latest",false])).await?;
     let height=quantity(head["number"].as_str().context("missing head")?)?;
     let block=format!("0x{:x}",height.checked_sub(100).context("head too low")?);
     let anchor=rpc.request("eth_getBlockByNumber",json!([block,false])).await?;
     let hash=anchor["hash"].as_str().context("missing block hash")?;
+    slipstream_inventory_at(rpc,tokens,&block,hash).await
+}
+async fn slipstream_inventory_at(rpc:&Rpc,tokens:&[String],block:&str,hash:&str)->Result<Value>{
+    use std::collections::{BTreeMap,BTreeSet};
     let calls:Vec<_>=SLIPSTREAM_FACTORIES.iter().map(|f|read_call(f,"tickSpacings()",&[])).collect();
     let raw=rpc.many(&block,&calls).await?;
     let mut calls=Vec::new();let mut specs=Vec::new();let mut factory_report=Vec::new();
@@ -724,17 +805,19 @@ async fn slipstream_inventory(rpc:&Rpc,tokens:&[String])->Result<Value>{
     }
     let mut metadata=Vec::new();
     for pool in found.keys(){
-        metadata.extend([read_call(pool,"token0()",&[]),read_call(pool,"token1()",&[]),read_call(pool,"tickSpacing()",&[]),read_call(pool,"liquidity()",&[]),read_call(USDC,"balanceOf(address)",&[addr_word(pool)])]);
+        metadata.extend([read_call(pool,"token0()",&[]),read_call(pool,"token1()",&[]),read_call(pool,"tickSpacing()",&[]),read_call(pool,"liquidity()",&[]),read_call(USDC,"balanceOf(address)",&[addr_word(pool)]),read_call(pool,"factory()",&[])]);
     }
     let raw=rpc.many(&block,&metadata).await?;
     let mut rows=Vec::new();
-    for ((pool,(token,spacing,factories)),fields) in found.into_iter().zip(raw.chunks_exact(5)){
+    for ((pool,(token,spacing,factories)),fields) in found.into_iter().zip(raw.chunks_exact(6)){
         let a=address(&fields[0])?;let b=address(&fields[1])?;
         ensure!((a==USDC && b==token)||(b==USDC && a==token),"Slipstream pool token mismatch");
         ensure!(number(&fields[2],0)?==spacing,"Slipstream pool spacing mismatch");
         let liquidity=number(&fields[3],0)?;
         let balance=number(&fields[4],0)?;
-        rows.push(json!({"pool":pool,"quote_token":token,"tick_spacing":spacing.to_string(),"factories":factories,
+        let deployed_factory=address(&fields[5])?;
+        ensure!(factories.contains(&deployed_factory),"pool deployment factory does not match discovered mappings");
+        rows.push(json!({"pool":pool,"quote_token":token,"tick_spacing":spacing.to_string(),"factories":factories,"deployed_factory":deployed_factory,
             "active_liquidity_raw":liquidity.to_string(),"usdc_balance_micro":balance.to_string(),
             "nonzero_liquidity_screen":liquidity>0,"balance_screen_1000_usdc":liquidity>0 && balance>=1_000_000_000,
             "inventory_only":true,"approved_for_quotes":false}));
@@ -809,9 +892,12 @@ async fn main()->Result<()>{
     let enable_stable=match env::var("BASE_ENABLE_STABLE").unwrap_or_else(|_|"0".into()).as_str(){
         "0"=>false,"1"=>true,_=>bail!("BASE_ENABLE_STABLE must be 0 or 1")
     };
+    let enable_slipstream=match env::var("BASE_ENABLE_SLIPSTREAM").unwrap_or_else(|_|"0".into()).as_str(){
+        "0"=>false,"1"=>true,_=>bail!("BASE_ENABLE_SLIPSTREAM must be 0 or 1")
+    };
     let mut previous=String::new();
     loop {
-        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector,enable_v3,enable_cross,head_lag,enable_stable).await {
+        match snapshot(&rpc,fee,cost,&previous,&tokens,&block_selector,enable_v3,enable_cross,head_lag,enable_stable,enable_slipstream).await {
             Ok(rows) if !rows.is_empty()=>{
                 let hash=rows[0]["block_hash"].as_str().context("missing hash")?;
                 for row in &rows {println!("{row}");}
